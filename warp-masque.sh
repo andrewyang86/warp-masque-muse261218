@@ -576,7 +576,7 @@ detect_config() { # $1=singbox|xray,先查运行进程,再查常见路径
   return 1
 }
 
-restart_core_service() { # $1=singbox|xray
+restart_core_service() { # $1=singbox|xray $2=auto 时不询问直接重启
   local svc=""
   svc="$(detect_running_service "$1" || true)"
   if [ -n "$svc" ]; then
@@ -588,7 +588,7 @@ restart_core_service() { # $1=singbox|xray
     elif systemctl list-unit-files 2>/dev/null | grep -q '^v2ray\.service'; then svc=v2ray; fi
   fi
   if [ -n "$svc" ]; then
-    if confirm "重启 $svc 服务使配置生效?"; then
+    if [ "${2:-}" = "auto" ] || confirm "重启 $svc 服务使配置生效?"; then
       systemctl restart "$svc" && green "$svc 已重启" || red "$svc 重启失败: journalctl -u $svc -n 50"
     fi
   else
@@ -737,12 +737,26 @@ install_all() {
 
 uninstall_all() {
   require_root_debian
+  # 先自动解除节点配置里的 WARP 接入并重启核心,恢复 VPS 原出口,
+  # 再停通道服务,避免节点指着已停掉的通道连不上
+  local core label cfg
+  for core in singbox xray; do
+    [ "$core" = "singbox" ] && label="sing-box" || label="Xray"
+    cfg="$(detect_config "$core" || true)"
+    if [ -n "$cfg" ] && [ -f "$cfg" ] && grep -q "warp-masque" "$cfg"; then
+      info "检测到 $label 配置接了 WARP ($cfg),先解除接入..."
+      if unpatch_config "$core" "$cfg"; then
+        restart_core_service "$core" auto
+      else
+        yellow "$label 配置解除失败,已保留原配置;卸载后请用备份文件还原并重启核心"
+      fi
+    fi
+  done
   systemctl disable --now "$ROUTER_SERVICE" >/dev/null 2>&1 || true
   rm -f "/etc/systemd/system/$ROUTER_SERVICE.service"
   systemctl daemon-reload
   warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
-  yellow "已停掉通道分发服务并断开 WARP。节点配置里的 warp-masque 出站还在,"
-  yellow "请先选菜单 6 解除节点 WARP 接入,或用备份文件 (*.bak-warp-*) 还原后重启核心。"
+  green "已停掉通道分发服务并断开 WARP,节点已恢复 VPS 原出口。"
   if confirm "同时卸载官方 cloudflare-warp 客户端吗?"; then
     apt-get remove -y cloudflare-warp || true
   fi
@@ -758,7 +772,7 @@ main_menu() {
   echo "  1) 一键安装 WARP(MASQUE) + 三通道,并接入节点配置"
   echo "  2) 只改节点配置接入 (sing-box / Xray)"
   echo "  3) 测试三个通道的出口 IP 和 Google 是否送中"
-  echo "  4) 卸载"
+  echo "  4) 卸载 (自动先解除节点 WARP 接入,再停通道)"
   echo "  5) 出口送中时重新申请 WARP 账户 (换出口 IP)"
   echo "  6) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
   echo "  0) 退出"
