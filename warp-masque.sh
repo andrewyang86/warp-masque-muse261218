@@ -566,7 +566,8 @@ detect_config() { # $1=singbox|xray,先查运行进程,再查常见路径
                 /root/agsbx/sb.json "$HOME/agsbx/sb.json")
   else
     candidates=(/usr/local/etc/xray/config.json /etc/xray/config.json \
-                /usr/local/x-ui/bin/config.json /etc/v2ray/config.json)
+                /usr/local/x-ui/bin/config.json /etc/v2ray/config.json \
+                /root/agsbx/xr.json "$HOME/agsbx/xr.json")
   fi
   local c
   for c in "${candidates[@]}"; do
@@ -645,6 +646,80 @@ patch_flow() { # $1=singbox|xray
   patch_config "$core" "$cfg" "$channel" "$scope" && restart_core_service "$core"
 }
 
+unpatch_config() { # $1=singbox|xray $2=配置文件路径:删掉 warp-masque 出站和规则,恢复直连
+  local core="$1" cfg="$2"
+  [ -f "$cfg" ] || { red "配置文件不存在: $cfg"; return 1; }
+  local backup="$cfg.bak-unwarp-$(date +%Y%m%d%H%M%S)"
+  cp -a "$cfg" "$backup" && green "已备份: $backup"
+  if ! CORE="$core" CFG="$cfg" python3 - <<'PYEOF'
+import json, os, sys
+core, cfg_path = os.environ["CORE"], os.environ["CFG"]
+try:
+    with open(cfg_path, encoding="utf-8") as f:
+        cfg = json.load(f)
+except Exception as e:
+    print(f"配置不是标准 JSON(可能带注释),脚本无法自动修改: {e}", file=sys.stderr)
+    sys.exit(1)
+
+def is_warp(tag):
+    return isinstance(tag, str) and tag.startswith("warp-masque")
+
+cfg["outbounds"] = [o for o in cfg.get("outbounds", []) if not is_warp(o.get("tag"))]
+if core == "singbox":
+    route = cfg.setdefault("route", {})
+    route["rules"] = [r for r in route.get("rules", []) if not is_warp(r.get("outbound"))]
+    if is_warp(route.get("final")):
+        route["final"] = "direct"
+else:
+    routing = cfg.setdefault("routing", {})
+    routing["rules"] = [r for r in routing.get("rules", []) if not is_warp(r.get("outboundTag"))]
+
+with open(cfg_path, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+print("WARP 接入已移除,恢复直连")
+PYEOF
+  then
+    red "修改配置失败,已还原备份"
+    cp -a "$backup" "$cfg"
+    return 1
+  fi
+
+  # 用正在运行的核心校验,失败自动还原
+  local bin=""
+  bin="$(detect_running_binary "$core" "$cfg" || true)"
+  if [ "$core" = "singbox" ]; then
+    [ -z "$bin" ] && command -v sing-box >/dev/null 2>&1 && bin="$(command -v sing-box)"
+    if [ -n "$bin" ] && ! "$bin" check -c "$cfg"; then
+      red "配置校验失败,已自动还原备份: $backup"; cp -a "$backup" "$cfg"; return 1
+    fi
+  else
+    [ -z "$bin" ] && command -v xray >/dev/null 2>&1 && bin="$(command -v xray)"
+    if [ -n "$bin" ]; then
+      "$bin" run -test -config "$cfg" >/dev/null 2>&1 || "$bin" -test -config "$cfg" >/dev/null 2>&1
+      if [ $? -ne 0 ]; then
+        red "配置校验失败,已自动还原备份: $backup"; cp -a "$backup" "$cfg"; return 1
+      fi
+    fi
+  fi
+  green "已恢复 VPS 原出口: $cfg"
+  return 0
+}
+
+unpatch_flow() { # $1=singbox|xray
+  local core="$1" label cfg
+  [ "$core" = "singbox" ] && label="sing-box" || label="Xray"
+  cfg="$(detect_config "$core" || true)"
+  if [ -n "$cfg" ]; then
+    green "已自动检测到 $label 配置: $cfg"
+  else
+    yellow "未自动检测到 $label 配置(进程未运行或路径不常见)"
+    cfg="$(ask "请输入 $label 配置文件路径" "")"
+  fi
+  [ -n "$cfg" ] || { red "未提供配置文件路径,跳过"; return 1; }
+  unpatch_config "$core" "$cfg" && restart_core_service "$core"
+}
+
 install_all() {
   require_root_debian
   check_ports
@@ -667,7 +742,7 @@ uninstall_all() {
   systemctl daemon-reload
   warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
   yellow "已停掉通道分发服务并断开 WARP。节点配置里的 warp-masque 出站还在,"
-  yellow "请用备份文件 (*.bak-warp-*) 还原,或手动删掉相关出站和路由规则后重启核心。"
+  yellow "请先选菜单 6 解除节点 WARP 接入,或用备份文件 (*.bak-warp-*) 还原后重启核心。"
   if confirm "同时卸载官方 cloudflare-warp 客户端吗?"; then
     apt-get remove -y cloudflare-warp || true
   fi
@@ -685,6 +760,7 @@ main_menu() {
   echo "  3) 测试三个通道的出口 IP 和 Google 是否送中"
   echo "  4) 卸载"
   echo "  5) 出口送中时重新申请 WARP 账户 (换出口 IP)"
+  echo "  6) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
   echo "  0) 退出"
   case "$(ask "请输入序号" "1")" in
     1) install_all ;;
@@ -696,6 +772,11 @@ main_menu() {
     3) test_egress ;;
     4) uninstall_all ;;
     5) reregister_warp ;;
+    6)
+      require_root_debian
+      confirm "解除 sing-box 的 WARP 接入吗?" && unpatch_flow singbox
+      confirm "解除 Xray 的 WARP 接入吗?" && unpatch_flow xray
+      ;;
     *) info "已退出" ;;
   esac
 }
