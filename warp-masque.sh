@@ -366,6 +366,14 @@ if core == "singbox":
     while idx < len(rules) and rules[idx].get("action") in ("sniff", "hijack-dns", "resolve"):
         idx += 1
     if scope == "all":
+        # agsbx 等脚本会在规则里放一条 ip_cidr 全量直连(::/0 + 0.0.0.0/0 -> direct),
+        # 它排在 final 前面会把所有流量截走,final 指向 WARP 也永远轮不到,必须删掉
+        def is_catchall_direct(r):
+            cidrs = set(r.get("ip_cidr") or [])
+            return (r.get("outbound") == "direct"
+                    and cidrs & {"::/0", "0.0.0.0/0"}
+                    and set(r.keys()) <= {"ip_cidr", "outbound", "action"})
+        rules[:] = [r for r in rules if not is_catchall_direct(r)]
         if not any(r.get("ip_is_private") is True and r.get("outbound") == "direct" for r in rules):
             rules.insert(idx, {"ip_is_private": True, "outbound": "direct"})
         route["final"] = chosen
