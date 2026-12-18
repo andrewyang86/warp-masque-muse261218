@@ -7,6 +7,7 @@
 #   2. 用一个独立的 sing-box 小服务做"出口通道分发":
 #        127.0.0.1:40001  只走 IPv4 WARP 出口
 #        127.0.0.1:40002  IPv4+IPv6 双栈 WARP 出口 (优先 IPv6,无 AAAA 时回落 IPv4)
+#        127.0.0.1:40003  只走 IPv6 WARP 出口 (绝不回落 IPv4,纯 IPv4 网站无法访问)
 #   3. 可选:自动把你的 sing-box / Xray 节点配置接上选定通道
 #      (改前自动备份,改后自动校验,校验失败自动还原)
 #
@@ -17,6 +18,7 @@ set -uo pipefail
 WARP_PORT=40000
 V4_PORT=40001
 DUAL_PORT=40002
+V6_PORT=40003
 STATE_DIR=/etc/warp-masque
 ROUTER_BIN_DIR=/usr/local/lib/warp-masque
 ROUTER_CONFIG="$STATE_DIR/router.json"
@@ -83,11 +85,11 @@ port_owner() { # 输出占用端口的进程名(可能为空)
 
 check_ports() {
   local port owner
-  for port in "$WARP_PORT" "$V4_PORT" "$DUAL_PORT"; do
+  for port in "$WARP_PORT" "$V4_PORT" "$DUAL_PORT" "$V6_PORT"; do
     owner="$(port_owner "$port")"
     [ -z "$owner" ] && continue
     case "$port:$owner" in
-      "$WARP_PORT":warp-svc|"$V4_PORT":sing-box|"$DUAL_PORT":sing-box) : ;;
+      "$WARP_PORT":warp-svc|"$V4_PORT":sing-box|"$DUAL_PORT":sing-box|"$V6_PORT":sing-box) : ;;
       *) die "端口 $port 已被进程 $owner 占用,请先停掉它再运行本脚本" ;;
     esac
   done
@@ -241,7 +243,8 @@ write_router_config() {
   },
   "inbounds": [
     { "type": "socks", "tag": "in-v4",   "listen": "127.0.0.1", "listen_port": $V4_PORT },
-    { "type": "socks", "tag": "in-dual", "listen": "127.0.0.1", "listen_port": $DUAL_PORT }
+    { "type": "socks", "tag": "in-dual", "listen": "127.0.0.1", "listen_port": $DUAL_PORT },
+    { "type": "socks", "tag": "in-v6",   "listen": "127.0.0.1", "listen_port": $V6_PORT }
   ],
   "outbounds": [
     { "type": "socks", "tag": "warp", "server": "127.0.0.1", "server_port": $WARP_PORT, "version": "5" },
@@ -254,7 +257,10 @@ write_router_config() {
       { "inbound": "in-v4", "action": "resolve", "server": "dns-warp", "strategy": "ipv4_only" },
       { "inbound": "in-v4", "outbound": "warp" },
       { "inbound": "in-dual", "action": "resolve", "server": "dns-warp", "strategy": "prefer_ipv6" },
-      { "inbound": "in-dual", "outbound": "warp" }
+      { "inbound": "in-dual", "outbound": "warp" },
+      { "inbound": "in-v6", "ip_version": 4, "action": "reject" },
+      { "inbound": "in-v6", "action": "resolve", "server": "dns-warp", "strategy": "ipv6_only" },
+      { "inbound": "in-v6", "outbound": "warp" }
     ],
     "final": "block"
   }
@@ -267,7 +273,7 @@ EOF
 install_router_service() {
   cat > "/etc/systemd/system/$ROUTER_SERVICE.service" <<EOF
 [Unit]
-Description=WARP MASQUE egress channel router (IPv4-only / dual-stack)
+Description=WARP MASQUE egress channel router (IPv4-only / dual-stack / IPv6-only)
 After=network-online.target warp-svc.service
 Wants=network-online.target
 
@@ -290,11 +296,12 @@ EOF
   green "出口通道已就绪:"
   green "  只 IPv4 出口      -> socks5://127.0.0.1:$V4_PORT"
   green "  IPv4+IPv6 双栈出口 -> socks5://127.0.0.1:$DUAL_PORT"
+  green "  只 IPv6 出口      -> socks5://127.0.0.1:$V6_PORT"
 }
 
 test_egress() {
   local name port ip google
-  for pair in "只IPv4通道:$V4_PORT" "双栈通道:$DUAL_PORT"; do
+  for pair in "只IPv4通道:$V4_PORT" "双栈通道:$DUAL_PORT" "只IPv6通道:$V6_PORT"; do
     name="${pair%%:*}"; port="${pair##*:}"
     ip="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$port" https://api64.ipify.org 2>/dev/null)"
     google="$(curl -s --max-time 10 -o /dev/null -D - -A 'Mozilla/5.0' \
@@ -314,7 +321,7 @@ test_egress() {
 }
 
 # ---------- 配置自动接入 ----------
-# patch_config <singbox|xray> <config_path> <v4|dual> <domains|all>
+# patch_config <singbox|xray> <config_path> <v4|dual|v6> <domains|all>
 patch_config() {
   local core="$1" cfg="$2" channel="$3" scope="$4"
   [ -f "$cfg" ] || { red "配置文件不存在: $cfg"; return 1; }
@@ -323,14 +330,15 @@ patch_config() {
   info "已备份: $backup"
 
   if ! CORE="$core" CFG="$cfg" CHANNEL="$channel" SCOPE="$scope" \
-       V4_PORT="$V4_PORT" DUAL_PORT="$DUAL_PORT" DOMAINS="$UNLOCK_DOMAINS" python3 - <<'PYEOF'
+       V4_PORT="$V4_PORT" DUAL_PORT="$DUAL_PORT" V6_PORT="$V6_PORT" DOMAINS="$UNLOCK_DOMAINS" python3 - <<'PYEOF'
 import json, os, sys
 
 core = os.environ["CORE"]; cfg_path = os.environ["CFG"]
 channel = os.environ["CHANNEL"]; scope = os.environ["SCOPE"]
-v4_port = int(os.environ["V4_PORT"]); dual_port = int(os.environ["DUAL_PORT"])
+v4_port = int(os.environ["V4_PORT"]); dual_port = int(os.environ["DUAL_PORT"]); v6_port = int(os.environ["V6_PORT"])
 domains = os.environ["DOMAINS"].split()
-chosen = "warp-masque-v4" if channel == "v4" else "warp-masque-dual"
+chosen = {"v4": "warp-masque-v4", "v6": "warp-masque-v6"}.get(channel, "warp-masque-dual")
+TAGS = ("warp-masque-v4", "warp-masque-dual", "warp-masque-v6")
 
 try:
     with open(cfg_path, encoding="utf-8") as f:
@@ -341,16 +349,18 @@ except Exception as e:
 
 if core == "singbox":
     outbounds = cfg.setdefault("outbounds", [])
-    outbounds[:] = [o for o in outbounds if o.get("tag") not in ("warp-masque-v4", "warp-masque-dual")]
+    outbounds[:] = [o for o in outbounds if o.get("tag") not in TAGS]
     if not any(o.get("tag") == "direct" for o in outbounds):
         outbounds.append({"type": "direct", "tag": "direct"})
     outbounds.append({"type": "socks", "tag": "warp-masque-v4",
                       "server": "127.0.0.1", "server_port": v4_port, "version": "5"})
     outbounds.append({"type": "socks", "tag": "warp-masque-dual",
                       "server": "127.0.0.1", "server_port": dual_port, "version": "5"})
+    outbounds.append({"type": "socks", "tag": "warp-masque-v6",
+                      "server": "127.0.0.1", "server_port": v6_port, "version": "5"})
     route = cfg.setdefault("route", {})
     rules = route.setdefault("rules", [])
-    rules[:] = [r for r in rules if r.get("outbound") not in ("warp-masque-v4", "warp-masque-dual")]
+    rules[:] = [r for r in rules if r.get("outbound") not in TAGS]
     # 插到 sniff / hijack-dns 等前置规则之后
     idx = 0
     while idx < len(rules) and rules[idx].get("action") in ("sniff", "hijack-dns", "resolve"):
@@ -362,21 +372,23 @@ if core == "singbox":
     else:
         # 上次选过"全部流量"时 final 还指向 WARP 通道,不改回来的话
         # 这次选"只套解锁域名"也不会生效,全部流量仍走 WARP
-        if route.get("final") in ("warp-masque-v4", "warp-masque-dual"):
+        if route.get("final") in TAGS:
             route["final"] = "direct"
         rules.insert(idx, {"domain_suffix": domains, "outbound": chosen})
 else:  # xray
     outbounds = cfg.setdefault("outbounds", [])
-    outbounds[:] = [o for o in outbounds if o.get("tag") not in ("warp-masque-v4", "warp-masque-dual")]
+    outbounds[:] = [o for o in outbounds if o.get("tag") not in TAGS]
     if not any(o.get("tag") == "direct" for o in outbounds):
         outbounds.append({"tag": "direct", "protocol": "freedom"})
     outbounds.append({"tag": "warp-masque-v4", "protocol": "socks",
                       "settings": {"servers": [{"address": "127.0.0.1", "port": v4_port}]}})
     outbounds.append({"tag": "warp-masque-dual", "protocol": "socks",
                       "settings": {"servers": [{"address": "127.0.0.1", "port": dual_port}]}})
+    outbounds.append({"tag": "warp-masque-v6", "protocol": "socks",
+                      "settings": {"servers": [{"address": "127.0.0.1", "port": v6_port}]}})
     routing = cfg.setdefault("routing", {})
     rules = routing.setdefault("rules", [])
-    rules[:] = [r for r in rules if r.get("outboundTag") not in ("warp-masque-v4", "warp-masque-dual")]
+    rules[:] = [r for r in rules if r.get("outboundTag") not in TAGS]
     idx = 0
     while idx < len(rules) and (rules[idx].get("outboundTag") == "api"
                                 or "api" in (rules[idx].get("inboundTag") or [])):
@@ -541,6 +553,14 @@ restart_core_service() { # $1=singbox|xray
   fi
 }
 
+refresh_router_if_installed() {
+  # 老版本装的通道分发服务没有只 IPv6 通道;改接入前先把通道配置刷新到当前版本
+  if [ -x "$ROUTER_BIN_DIR/sing-box" ] && [ -f "/etc/systemd/system/$ROUTER_SERVICE.service" ]; then
+    write_router_config
+    install_router_service
+  fi
+}
+
 patch_flow() { # $1=singbox|xray
   local core="$1" label cfg channel scope
   [ "$core" = "singbox" ] && label="sing-box" || label="Xray"
@@ -548,7 +568,7 @@ patch_flow() { # $1=singbox|xray
   if [ "$core" = "xray" ] && systemctl is-active --quiet x-ui 2>/dev/null; then
     yellow "检测到 3x-ui 面板正在运行:面板会覆盖手动改的 config.json。"
     yellow "请改在面板里操作:Xray 设置 -> 出站规则添加 socks 出站 127.0.0.1:$V4_PORT(只IPv4)"
-    yellow "或 127.0.0.1:$DUAL_PORT(双栈),再在路由规则里把解锁域名指向它。"
+    yellow "或 127.0.0.1:$DUAL_PORT(双栈)/127.0.0.1:$V6_PORT(只IPv6),再在路由规则里把解锁域名指向它。"
     confirm "仍然要脚本直接改配置文件吗?" || return 0
   fi
 
@@ -563,9 +583,11 @@ patch_flow() { # $1=singbox|xray
 
   info "选择出口通道:"
   info "  1) 只 IPv4 WARP 出口"
-  info "  2) IPv4+IPv6 双栈 WARP 出口 (推荐,IPv6 出口更不容易送中)"
+  info "  2) IPv4+IPv6 双栈 WARP 出口 (推荐,优先 IPv6,无 IPv6 时回落 IPv4)"
+  info "  3) 只 IPv6 WARP 出口 (绝不回落 IPv4,纯 IPv4 网站无法访问)"
   case "$(ask "请输入序号" "2")" in
     1) channel=v4 ;;
+    3) channel=v6 ;;
     *) channel=dual ;;
   esac
 
@@ -577,6 +599,7 @@ patch_flow() { # $1=singbox|xray
     *) scope=domains ;;
   esac
 
+  refresh_router_if_installed
   patch_config "$core" "$cfg" "$channel" "$scope" && restart_core_service "$core"
 }
 
@@ -613,10 +636,11 @@ main_menu() {
   echo "  纯IPv4 VPS + MASQUE WARP 出口脚本"
   echo "  只IPv4通道: 127.0.0.1:$V4_PORT"
   echo "  双栈通道  : 127.0.0.1:$DUAL_PORT"
+  echo "  只IPv6通道: 127.0.0.1:$V6_PORT"
   echo "==============================================="
-  echo "  1) 一键安装 WARP(MASQUE) + 双通道,并接入节点配置"
+  echo "  1) 一键安装 WARP(MASQUE) + 三通道,并接入节点配置"
   echo "  2) 只改节点配置接入 (sing-box / Xray)"
-  echo "  3) 测试两个通道的出口 IP 和 Google 是否送中"
+  echo "  3) 测试三个通道的出口 IP 和 Google 是否送中"
   echo "  4) 卸载"
   echo "  5) 出口送中时重新申请 WARP 账户 (换出口 IP)"
   echo "  0) 退出"
