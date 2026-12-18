@@ -6,19 +6,13 @@ MASQUE WARP egress script for IPv4 VPS
 
 ## 一键运行
 
-在 VPS 上执行这一条命令即可（需要 Debian/Ubuntu、root 权限）：
-
-```bash
-sudo bash <(curl -fsSL https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh)
-```
-
-如果 SSH 登录的本来就是 root 账号，可以去掉 `sudo`：
+在 VPS 上以 root 执行这一条命令即可（需要 Debian/Ubuntu）：
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh)
 ```
 
-> 注意：不要用 `curl ... | sudo bash` 的管道写法，脚本有交互菜单，管道会占用键盘输入。
+> 注意：不要用 `curl ... | bash` 的管道写法，脚本有交互菜单，管道会占用键盘输入。
 
 ## 功能
 
@@ -42,6 +36,18 @@ bash <(curl -fsSL https://raw.githubusercontent.com/andrewyang86/warp-masque-mus
 3. 测试三个通道的出口 IP 和 Google 是否送中
 4. 卸载
 5. 出口送中时重新申请 WARP 账户（换出口 IP；三个通道都会变，双栈干净时不建议）
+
+## 通道说明（备注）
+
+脚本提供三个出口通道，接入 sing-box / Xray 配置时按序号选择，两种核心可分别选：
+
+- **1) 只 IPv4**（`127.0.0.1:40001`）：只走 IPv4 WARP 出口。IPv4 出口是多人共用的 NAT 池，容易被 Google 判定为中国（送中、跳 google.com.hk），一般不推荐。
+- **2) IPv4+IPv6 双栈**（`127.0.0.1:40002`，推荐）：优先走 IPv6 出口，目标网站没有 IPv6 地址时才回落 IPv4。Google 等大网站都有 IPv6 地址，实际走的是干净的 IPv6 出口。
+- **3) 只 IPv6**（`127.0.0.1:40003`）：只走 IPv6 WARP 出口，绝不回落 IPv4，Google 看不到送中的 IPv4 出口；代价是纯 IPv4 网站直接连不上。
+
+切换通道不用重装 WARP：重新运行一键命令，选 **2**（只改节点配置接入），选核心后通道选对应序号，范围选 **1**（只套解锁域名）或 **2**（全部流量），最后确认重启核心服务。脚本会自动把通道分发服务刷新到最新版本，老版本安装的机器也能直接切到只 IPv6 通道。
+
+如果某个解锁服务在只 IPv6 通道下打不开，多半是它只有 IPv4 地址，切回双栈通道（选项 2 里通道选 2）即可。菜单选项 **3** 可以随时测试三个通道的出口 IP 和 Google 是否送中。
 
 ## 前提
 
