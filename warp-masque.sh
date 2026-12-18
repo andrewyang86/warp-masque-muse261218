@@ -1,0 +1,525 @@
+#!/usr/bin/env bash
+# warp-masque.sh
+# 纯 IPv4 VPS + 官方 Cloudflare WARP MASQUE 出口一键脚本
+#
+# 它做三件事:
+#   1. 安装官方 cloudflare-warp,切到 MASQUE + 本地代理模式 (127.0.0.1:40000)
+#   2. 用一个独立的 sing-box 小服务做"出口通道分发":
+#        127.0.0.1:40001  只走 IPv4 WARP 出口
+#        127.0.0.1:40002  IPv4+IPv6 双栈 WARP 出口 (优先 IPv6,无 AAAA 时回落 IPv4)
+#   3. 可选:自动把你的 sing-box / Xray 节点配置接上选定通道
+#      (改前自动备份,改后自动校验,校验失败自动还原)
+#
+# 适用: Debian / Ubuntu, root 运行, x86_64 或 arm64
+# 用法: chmod +x warp-masque.sh && sudo ./warp-masque.sh
+set -uo pipefail
+
+WARP_PORT=40000
+V4_PORT=40001
+DUAL_PORT=40002
+STATE_DIR=/etc/warp-masque
+ROUTER_BIN_DIR=/usr/local/lib/warp-masque
+ROUTER_CONFIG="$STATE_DIR/router.json"
+ROUTER_SERVICE=warp-masque-router
+UNLOCK_DOMAINS="google.com googleapis.com gstatic.com youtube.com googlevideo.com ytimg.com chatgpt.com openai.com oaistatic.com oaiusercontent.com netflix.com nflxvideo.net nflximg.net disneyplus.com"
+
+red()   { printf '\033[31m%s\033[0m\n' "$*"; }
+green() { printf '\033[32m%s\033[0m\n' "$*"; }
+yellow(){ printf '\033[33m%s\033[0m\n' "$*"; }
+info()  { printf '%s\n' "$*"; }
+die()   { red "错误: $*"; exit 1; }
+
+ask() { # ask "提示" "默认值" -> 输出用户输入
+  local prompt="$1" def="${2:-}" ans=""
+  if [ -n "$def" ]; then
+    read -r -p "$prompt [$def]: " ans || true
+    printf '%s' "${ans:-$def}"
+  else
+    read -r -p "$prompt: " ans || true
+    printf '%s' "$ans"
+  fi
+}
+
+confirm() { # confirm "提示" -> 0=yes
+  local ans
+  ans="$(ask "$1 (y/n)" "y")"
+  case "$ans" in y|Y|yes|YES) return 0;; *) return 1;; esac
+}
+
+require_root_debian() {
+  [ "$(id -u)" = "0" ] || die "请用 root 运行: sudo ./warp-masque.sh"
+  [ -r /etc/os-release ] || die "无法识别系统,本脚本只支持 Debian/Ubuntu"
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  case "${ID:-}" in
+    debian|ubuntu) : ;;
+    *) die "本脚本只支持 Debian/Ubuntu,当前系统: ${ID:-未知}" ;;
+  esac
+  command -v systemctl >/dev/null 2>&1 || die "未找到 systemd,无法继续"
+  # 精简版 Debian/Ubuntu 镜像常缺这些小工具,先一次性补齐,
+  # 免得装到一半才因 gpg / lsb_release / ss 不存在而报错
+  local pkgs=()
+  command -v curl >/dev/null 2>&1 || pkgs+=(curl ca-certificates)
+  command -v gpg >/dev/null 2>&1 || pkgs+=(gnupg)
+  command -v ss >/dev/null 2>&1 || pkgs+=(iproute2)
+  command -v python3 >/dev/null 2>&1 || pkgs+=(python3)
+  command -v tar >/dev/null 2>&1 || pkgs+=(tar)
+  if [ "${#pkgs[@]}" -gt 0 ]; then
+    info "正在安装缺少的基础工具: ${pkgs[*]}"
+    apt-get update && apt-get install -y "${pkgs[@]}" \
+      || die "安装基础工具失败: ${pkgs[*]}"
+  fi
+}
+
+port_owner() { # 输出占用端口的进程名(可能为空)
+  ss -lntp 2>/dev/null | awk -v p=":$1" '$4 ~ p"$" {print}' | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n1
+}
+
+check_ports() {
+  local port owner
+  for port in "$WARP_PORT" "$V4_PORT" "$DUAL_PORT"; do
+    owner="$(port_owner "$port")"
+    [ -z "$owner" ] && continue
+    case "$port:$owner" in
+      "$WARP_PORT":warp-svc|"$V4_PORT":sing-box|"$DUAL_PORT":sing-box) : ;;
+      *) die "端口 $port 已被进程 $owner 占用,请先停掉它再运行本脚本" ;;
+    esac
+  done
+}
+
+install_warp() {
+  if ! command -v warp-cli >/dev/null 2>&1; then
+    info "正在安装官方 Cloudflare WARP 客户端..."
+    mkdir -p /usr/share/keyrings
+    curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
+      | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg \
+      || die "下载 Cloudflare 软件源密钥失败"
+    # 发行版代号优先从 /etc/os-release 读,不依赖 lsb_release 是否安装
+    local codename
+    codename="$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")"
+    [ -n "$codename" ] || codename="$(lsb_release -cs 2>/dev/null || true)"
+    [ -n "$codename" ] || die "无法识别系统版本代号,无法添加 Cloudflare 软件源"
+    # Cloudflare 官方源只发布 LTS / 稳定版代号 (Debian 12/13,
+    # Ubuntu 22.04/24.04/26.04)。非 LTS 的 Ubuntu (如 25.10 questing)
+    # 直接用自身代号会因没有 Release 文件让 apt-get update 整体失败,
+    # 还会在系统里留下一个坏源,所以映射到最近的受支持代号。
+    case "$codename" in
+      bookworm|trixie|jammy|noble|resolute) : ;;
+      lunar|mantic|oracular|plucky|questing)
+        yellow "Cloudflare 官方源不支持 $codename,改用 noble (Ubuntu 24.04 LTS) 的包"
+        codename=noble ;;
+      forky|sid)
+        yellow "Cloudflare 官方源不支持 $codename,改用 trixie (Debian 13) 的包"
+        codename=trixie ;;
+      *)
+        yellow "未确认 Cloudflare 官方源是否支持 $codename,先按此代号尝试" ;;
+    esac
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $codename main" \
+      > /etc/apt/sources.list.d/cloudflare-client.list
+    if ! apt-get update; then
+      # 别把坏源留在系统里,否则以后每次 apt-get update 都会报错
+      rm -f /etc/apt/sources.list.d/cloudflare-client.list
+      die "apt-get update 失败,已移除刚添加的 Cloudflare 软件源。把上面的报错发给作者,并注明你的系统版本 (cat /etc/os-release)"
+    fi
+    apt-get install -y cloudflare-warp || die "安装 cloudflare-warp 失败"
+  else
+    info "检测到已安装 warp-cli,跳过安装。"
+  fi
+  systemctl enable --now warp-svc >/dev/null 2>&1 || die "启动 warp-svc 服务失败"
+  sleep 2
+
+  # 没有注册过才注册;已有注册直接复用,避免刷注册被限速
+  if ! warp-cli --accept-tos registration show >/dev/null 2>&1; then
+    info "正在注册新的 WARP 账户..."
+    warp-cli --accept-tos registration new || die "WARP 注册失败,稍等几分钟再试(可能被限速)"
+  fi
+
+  # 先断开再改设置,确保 mode proxy 在 connect 之前生效,不接管整机路由
+  warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+  warp-cli --accept-tos tunnel protocol set MASQUE || die "切换 MASQUE 协议失败"
+  warp-cli --accept-tos mode proxy || die "切换本地代理模式失败"
+  warp-cli --accept-tos proxy port "$WARP_PORT" || die "设置代理端口失败"
+  warp-cli --accept-tos connect || die "WARP 连接失败"
+
+  info "等待 WARP 连接..."
+  local i
+  for i in $(seq 1 15); do
+    if curl -s --max-time 5 --socks5-hostname "127.0.0.1:$WARP_PORT" \
+         https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^warp=on'; then
+      green "WARP MASQUE 已连接 (127.0.0.1:$WARP_PORT)"
+      return 0
+    fi
+    sleep 2
+  done
+  die "WARP 连接超时,请运行 warp-cli status 查看状态"
+}
+
+singbox_version_ok() { # $1 = binary
+  local v major minor
+  v="$("$1" version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+' | head -n1)"
+  [ -n "$v" ] || return 1
+  major="${v%%.*}"; minor="${v##*.}"
+  [ "$major" -gt 1 ] || { [ "$major" = "1" ] && [ "$minor" -ge 11 ]; }
+}
+
+ensure_router_binary() {
+  mkdir -p "$ROUTER_BIN_DIR" "$STATE_DIR"
+  if [ -x "$ROUTER_BIN_DIR/sing-box" ] && singbox_version_ok "$ROUTER_BIN_DIR/sing-box"; then
+    return 0
+  fi
+  if command -v sing-box >/dev/null 2>&1 && singbox_version_ok "$(command -v sing-box)"; then
+    cp "$(command -v sing-box)" "$ROUTER_BIN_DIR/sing-box"
+    chmod +x "$ROUTER_BIN_DIR/sing-box"
+    return 0
+  fi
+  info "未找到可用的 sing-box,正在下载官方最新版(只用于出口通道分发,不影响你的节点)..."
+  local arch tag ver url tmp
+  case "$(uname -m)" in
+    x86_64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) die "不支持的架构: $(uname -m)" ;;
+  esac
+  tag="$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+        | grep -m1 '"tag_name"' | cut -d'"' -f4)"
+  [ -n "$tag" ] || die "获取 sing-box 最新版本失败"
+  ver="${tag#v}"
+  url="https://github.com/SagerNet/sing-box/releases/download/$tag/sing-box-$ver-linux-$arch.tar.gz"
+  tmp="$(mktemp -d)"
+  curl -fsSL "$url" -o "$tmp/sb.tar.gz" || die "下载 sing-box 失败: $url"
+  tar -xzf "$tmp/sb.tar.gz" -C "$tmp" || die "解压 sing-box 失败"
+  install -m 0755 "$tmp/sing-box-$ver-linux-$arch/sing-box" "$ROUTER_BIN_DIR/sing-box" \
+    || die "安装 sing-box 失败"
+  rm -rf "$tmp"
+  green "已安装 sing-box $tag 到 $ROUTER_BIN_DIR/sing-box"
+}
+
+write_router_config() {
+  mkdir -p "$STATE_DIR"
+  cat > "$ROUTER_CONFIG" <<EOF
+{
+  "log": { "level": "warn" },
+  "dns": {
+    "servers": [
+      { "type": "https", "tag": "dns-warp", "server": "1.1.1.1", "detour": "warp" }
+    ]
+  },
+  "inbounds": [
+    { "type": "socks", "tag": "in-v4",   "listen": "127.0.0.1", "listen_port": $V4_PORT },
+    { "type": "socks", "tag": "in-dual", "listen": "127.0.0.1", "listen_port": $DUAL_PORT }
+  ],
+  "outbounds": [
+    { "type": "socks", "tag": "warp", "server": "127.0.0.1", "server_port": $WARP_PORT, "version": "5" },
+    { "type": "direct", "tag": "direct" },
+    { "type": "block", "tag": "block" }
+  ],
+  "route": {
+    "rules": [
+      { "inbound": "in-v4", "ip_version": 6, "action": "reject" },
+      { "inbound": "in-v4", "action": "resolve", "server": "dns-warp", "strategy": "ipv4_only" },
+      { "inbound": "in-v4", "outbound": "warp" },
+      { "inbound": "in-dual", "action": "resolve", "server": "dns-warp", "strategy": "prefer_ipv6" },
+      { "inbound": "in-dual", "outbound": "warp" }
+    ],
+    "final": "block"
+  }
+}
+EOF
+  "$ROUTER_BIN_DIR/sing-box" check -c "$ROUTER_CONFIG" \
+    || die "通道分发配置校验失败,请把上面的报错发给作者"
+}
+
+install_router_service() {
+  cat > "/etc/systemd/system/$ROUTER_SERVICE.service" <<EOF
+[Unit]
+Description=WARP MASQUE egress channel router (IPv4-only / dual-stack)
+After=network-online.target warp-svc.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$ROUTER_BIN_DIR/sing-box run -c $ROUTER_CONFIG
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable "$ROUTER_SERVICE" >/dev/null 2>&1
+  systemctl restart "$ROUTER_SERVICE" || die "启动通道分发服务失败: journalctl -u $ROUTER_SERVICE -n 50"
+  sleep 2
+  systemctl is-active --quiet "$ROUTER_SERVICE" \
+    || die "通道分发服务未运行: journalctl -u $ROUTER_SERVICE -n 50"
+  green "出口通道已就绪:"
+  green "  只 IPv4 出口      -> socks5://127.0.0.1:$V4_PORT"
+  green "  IPv4+IPv6 双栈出口 -> socks5://127.0.0.1:$DUAL_PORT"
+}
+
+test_egress() {
+  local name port ip google
+  for pair in "只IPv4通道:$V4_PORT" "双栈通道:$DUAL_PORT"; do
+    name="${pair%%:*}"; port="${pair##*:}"
+    ip="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$port" https://api64.ipify.org 2>/dev/null)"
+    google="$(curl -s --max-time 10 -o /dev/null -D - -A 'Mozilla/5.0' \
+      -x "socks5h://127.0.0.1:$port" 'https://www.google.com/search?q=weather&hl=en' 2>/dev/null \
+      | grep -iE '^(HTTP|location)' | tr -d '\r' | paste -sd' ' -)"
+    info "[$name] 出口IP: ${ip:-获取失败}"
+    info "[$name] Google: ${google:-无响应}"
+    case "$google" in
+      *google.com.hk*|*google.cn*) yellow "[$name] Google 跳香港/大陆,此通道出口已送中,可重连或换注册再测" ;;
+      *"/sorry/"*) yellow "[$name] Google 弹人机验证,此出口被标记,可重连或换注册再测" ;;
+      *" 200"*) green "[$name] Google 正常,不送中" ;;
+    esac
+  done
+  local v6
+  v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
+  info "[双栈通道] IPv6出口: ${v6:-获取失败}"
+}
+
+# ---------- 配置自动接入 ----------
+# patch_config <singbox|xray> <config_path> <v4|dual> <domains|all>
+patch_config() {
+  local core="$1" cfg="$2" channel="$3" scope="$4"
+  [ -f "$cfg" ] || { red "配置文件不存在: $cfg"; return 1; }
+  local backup="$cfg.bak-warp-$(date +%Y%m%d%H%M%S)"
+  cp -a "$cfg" "$backup" || { red "备份失败: $cfg"; return 1; }
+  info "已备份: $backup"
+
+  if ! CORE="$core" CFG="$cfg" CHANNEL="$channel" SCOPE="$scope" \
+       V4_PORT="$V4_PORT" DUAL_PORT="$DUAL_PORT" DOMAINS="$UNLOCK_DOMAINS" python3 - <<'PYEOF'
+import json, os, sys
+
+core = os.environ["CORE"]; cfg_path = os.environ["CFG"]
+channel = os.environ["CHANNEL"]; scope = os.environ["SCOPE"]
+v4_port = int(os.environ["V4_PORT"]); dual_port = int(os.environ["DUAL_PORT"])
+domains = os.environ["DOMAINS"].split()
+chosen = "warp-masque-v4" if channel == "v4" else "warp-masque-dual"
+
+try:
+    with open(cfg_path, encoding="utf-8") as f:
+        cfg = json.load(f)
+except Exception as e:
+    print(f"配置不是标准 JSON(可能带注释),脚本不敢自动改: {e}", file=sys.stderr)
+    sys.exit(2)
+
+if core == "singbox":
+    outbounds = cfg.setdefault("outbounds", [])
+    outbounds[:] = [o for o in outbounds if o.get("tag") not in ("warp-masque-v4", "warp-masque-dual")]
+    if not any(o.get("tag") == "direct" for o in outbounds):
+        outbounds.append({"type": "direct", "tag": "direct"})
+    outbounds.append({"type": "socks", "tag": "warp-masque-v4",
+                      "server": "127.0.0.1", "server_port": v4_port, "version": "5"})
+    outbounds.append({"type": "socks", "tag": "warp-masque-dual",
+                      "server": "127.0.0.1", "server_port": dual_port, "version": "5"})
+    route = cfg.setdefault("route", {})
+    rules = route.setdefault("rules", [])
+    rules[:] = [r for r in rules if r.get("outbound") not in ("warp-masque-v4", "warp-masque-dual")]
+    # 插到 sniff / hijack-dns 等前置规则之后
+    idx = 0
+    while idx < len(rules) and rules[idx].get("action") in ("sniff", "hijack-dns", "resolve"):
+        idx += 1
+    if scope == "all":
+        if not any(r.get("ip_is_private") is True and r.get("outbound") == "direct" for r in rules):
+            rules.insert(idx, {"ip_is_private": True, "outbound": "direct"})
+        route["final"] = chosen
+    else:
+        # 上次选过"全部流量"时 final 还指向 WARP 通道,不改回来的话
+        # 这次选"只套解锁域名"也不会生效,全部流量仍走 WARP
+        if route.get("final") in ("warp-masque-v4", "warp-masque-dual"):
+            route["final"] = "direct"
+        rules.insert(idx, {"domain_suffix": domains, "outbound": chosen})
+else:  # xray
+    outbounds = cfg.setdefault("outbounds", [])
+    outbounds[:] = [o for o in outbounds if o.get("tag") not in ("warp-masque-v4", "warp-masque-dual")]
+    if not any(o.get("tag") == "direct" for o in outbounds):
+        outbounds.append({"tag": "direct", "protocol": "freedom"})
+    outbounds.append({"tag": "warp-masque-v4", "protocol": "socks",
+                      "settings": {"servers": [{"address": "127.0.0.1", "port": v4_port}]}})
+    outbounds.append({"tag": "warp-masque-dual", "protocol": "socks",
+                      "settings": {"servers": [{"address": "127.0.0.1", "port": dual_port}]}})
+    routing = cfg.setdefault("routing", {})
+    rules = routing.setdefault("rules", [])
+    rules[:] = [r for r in rules if r.get("outboundTag") not in ("warp-masque-v4", "warp-masque-dual")]
+    idx = 0
+    while idx < len(rules) and (rules[idx].get("outboundTag") == "api"
+                                or "api" in (rules[idx].get("inboundTag") or [])):
+        idx += 1
+    if scope == "all":
+        private_rule = {"type": "field",
+                        "ip": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128"],
+                        "outboundTag": "direct"}
+        # 私网直连必须排在全量 WARP 规则前面;重跑时旧规则还在,
+        # 先挪到前面再插全量规则,否则私网流量会被全量规则先匹配走 WARP
+        if private_rule in rules:
+            rules.remove(private_rule)
+        rules.insert(idx, private_rule)
+        rules.insert(idx + 1, {"type": "field", "network": "tcp,udp", "outboundTag": chosen})
+    else:
+        rules.insert(idx, {"type": "field",
+                           "domain": ["domain:" + d for d in domains],
+                           "outboundTag": chosen})
+
+with open(cfg_path, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+print("配置已写入")
+PYEOF
+  then
+    red "写入配置失败,已还原备份"
+    cp -a "$backup" "$cfg"
+    return 1
+  fi
+
+  # 校验,失败自动还原
+  local ok=1
+  if [ "$core" = "singbox" ]; then
+    local sb_bin=""
+    command -v sing-box >/dev/null 2>&1 && sb_bin="$(command -v sing-box)"
+    [ -z "$sb_bin" ] && [ -x "$ROUTER_BIN_DIR/sing-box" ] && sb_bin="$ROUTER_BIN_DIR/sing-box"
+    if [ -n "$sb_bin" ]; then
+      "$sb_bin" check -c "$cfg" && ok=0
+    else
+      yellow "未找到 sing-box 二进制,跳过校验,请自行确认配置"
+      ok=0
+    fi
+  else
+    if command -v xray >/dev/null 2>&1; then
+      xray run -test -config "$cfg" >/dev/null 2>&1 || xray -test -config "$cfg" >/dev/null 2>&1
+      [ $? -eq 0 ] && ok=0
+    else
+      yellow "未找到 xray 二进制,跳过校验,请自行确认配置"
+      ok=0
+    fi
+  fi
+  if [ "$ok" != "0" ]; then
+    red "配置校验失败,已自动还原备份: $backup"
+    cp -a "$backup" "$cfg"
+    return 1
+  fi
+  green "配置校验通过: $cfg"
+  return 0
+}
+
+detect_config() { # $1=singbox|xray,输出第一个存在的常见路径
+  local candidates=()
+  if [ "$1" = "singbox" ]; then
+    candidates=(/etc/sing-box/config.json /usr/local/etc/sing-box/config.json \
+                "$HOME/sing-box/config.json" /etc/s-box/sb.json)
+  else
+    candidates=(/usr/local/etc/xray/config.json /etc/xray/config.json \
+                /usr/local/x-ui/bin/config.json /etc/v2ray/config.json)
+  fi
+  local c
+  for c in "${candidates[@]}"; do
+    [ -f "$c" ] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+restart_core_service() { # $1=singbox|xray
+  local svc=""
+  if [ "$1" = "singbox" ]; then
+    systemctl list-unit-files 2>/dev/null | grep -q '^sing-box\.service' && svc=sing-box
+  else
+    if systemctl list-unit-files 2>/dev/null | grep -q '^xray\.service'; then svc=xray
+    elif systemctl list-unit-files 2>/dev/null | grep -q '^v2ray\.service'; then svc=v2ray; fi
+  fi
+  if [ -n "$svc" ]; then
+    if confirm "重启 $svc 服务使配置生效?"; then
+      systemctl restart "$svc" && green "$svc 已重启" || red "$svc 重启失败: journalctl -u $svc -n 50"
+    fi
+  else
+    yellow "未检测到对应的 systemd 服务,请手动重启你的节点核心"
+  fi
+}
+
+patch_flow() { # $1=singbox|xray
+  local core="$1" label cfg channel scope
+  [ "$core" = "singbox" ] && label="sing-box" || label="Xray"
+
+  if [ "$core" = "xray" ] && systemctl is-active --quiet x-ui 2>/dev/null; then
+    yellow "检测到 3x-ui 面板正在运行:面板会覆盖手动改的 config.json。"
+    yellow "请改在面板里操作:Xray 设置 -> 出站规则添加 socks 出站 127.0.0.1:$V4_PORT(只IPv4)"
+    yellow "或 127.0.0.1:$DUAL_PORT(双栈),再在路由规则里把解锁域名指向它。"
+    confirm "仍然要脚本直接改配置文件吗?" || return 0
+  fi
+
+  cfg="$(detect_config "$core" || true)"
+  cfg="$(ask "请输入 $label 配置文件路径" "$cfg")"
+  [ -n "$cfg" ] || { red "未提供配置文件路径,跳过"; return 1; }
+
+  info "选择出口通道:"
+  info "  1) 只 IPv4 WARP 出口"
+  info "  2) IPv4+IPv6 双栈 WARP 出口 (推荐,IPv6 出口更不容易送中)"
+  case "$(ask "请输入序号" "2")" in
+    1) channel=v4 ;;
+    *) channel=dual ;;
+  esac
+
+  info "选择套 WARP 的范围:"
+  info "  1) 只套解锁域名 (Google/ChatGPT/Netflix 等,推荐)"
+  info "  2) 全部流量都套 WARP"
+  case "$(ask "请输入序号" "1")" in
+    2) scope=all ;;
+    *) scope=domains ;;
+  esac
+
+  patch_config "$core" "$cfg" "$channel" "$scope" && restart_core_service "$core"
+}
+
+install_all() {
+  require_root_debian
+  check_ports
+  install_warp
+  ensure_router_binary
+  write_router_config
+  install_router_service
+  test_egress
+  echo
+  if confirm "现在把 sing-box 节点配置接上 WARP 通道吗?"; then patch_flow singbox; fi
+  if confirm "现在把 Xray 节点配置接上 WARP 通道吗?"; then patch_flow xray; fi
+  echo
+  green "完成。以后随时可重跑本脚本选 3 测出口、选 2 改接入配置。"
+}
+
+uninstall_all() {
+  require_root_debian
+  systemctl disable --now "$ROUTER_SERVICE" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$ROUTER_SERVICE.service"
+  systemctl daemon-reload
+  warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+  yellow "已停掉通道分发服务并断开 WARP。节点配置里的 warp-masque 出站还在,"
+  yellow "请用备份文件 (*.bak-warp-*) 还原,或手动删掉相关出站和路由规则后重启核心。"
+  if confirm "同时卸载官方 cloudflare-warp 客户端吗?"; then
+    apt-get remove -y cloudflare-warp || true
+  fi
+}
+
+main_menu() {
+  echo "==============================================="
+  echo "  纯IPv4 VPS + MASQUE WARP 出口脚本"
+  echo "  只IPv4通道: 127.0.0.1:$V4_PORT"
+  echo "  双栈通道  : 127.0.0.1:$DUAL_PORT"
+  echo "==============================================="
+  echo "  1) 一键安装 WARP(MASQUE) + 双通道,并接入节点配置"
+  echo "  2) 只改节点配置接入 (sing-box / Xray)"
+  echo "  3) 测试两个通道的出口 IP 和 Google 是否送中"
+  echo "  4) 卸载"
+  echo "  0) 退出"
+  case "$(ask "请输入序号" "1")" in
+    1) install_all ;;
+    2)
+      require_root_debian
+      confirm "接入 sing-box 配置吗?" && patch_flow singbox
+      confirm "接入 Xray 配置吗?" && patch_flow xray
+      ;;
+    3) test_egress ;;
+    4) uninstall_all ;;
+    *) info "已退出" ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main_menu
+fi
