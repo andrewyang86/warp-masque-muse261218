@@ -36,6 +36,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/andrewyang86/warp-masque-mus
 3. 测试三个通道的出口 IP 和 Google 是否送中
 4. 卸载
 5. 出口送中时重新申请 WARP 账户（换出口 IP；三个通道都会变，双栈干净时不建议）
+6. 解除节点 WARP 接入，恢复 VPS 原出口（保留 WARP 通道，以后可再接入）
 
 ## 通道说明（备注）
 
