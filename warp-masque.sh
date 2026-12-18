@@ -419,21 +419,25 @@ PYEOF
     return 1
   fi
 
-  # 校验,失败自动还原
-  local ok=1
+  # 校验,失败自动还原。二进制优先从正在运行的进程找(agsbx 等脚本装的核心
+  # 不在 PATH 里,名字也可能不叫 xray/sing-box),找不到才查 PATH
+  local ok=1 validated=0 bin=""
+  bin="$(detect_running_binary "$core" "$cfg" || true)"
   if [ "$core" = "singbox" ]; then
-    local sb_bin=""
-    command -v sing-box >/dev/null 2>&1 && sb_bin="$(command -v sing-box)"
-    [ -z "$sb_bin" ] && [ -x "$ROUTER_BIN_DIR/sing-box" ] && sb_bin="$ROUTER_BIN_DIR/sing-box"
-    if [ -n "$sb_bin" ]; then
-      "$sb_bin" check -c "$cfg" && ok=0
+    [ -z "$bin" ] && command -v sing-box >/dev/null 2>&1 && bin="$(command -v sing-box)"
+    [ -z "$bin" ] && [ -x "$ROUTER_BIN_DIR/sing-box" ] && bin="$ROUTER_BIN_DIR/sing-box"
+    if [ -n "$bin" ]; then
+      validated=1
+      "$bin" check -c "$cfg" && ok=0
     else
       yellow "未找到 sing-box 二进制,跳过校验,请自行确认配置"
       ok=0
     fi
   else
-    if command -v xray >/dev/null 2>&1; then
-      xray run -test -config "$cfg" >/dev/null 2>&1 || xray -test -config "$cfg" >/dev/null 2>&1
+    [ -z "$bin" ] && command -v xray >/dev/null 2>&1 && bin="$(command -v xray)"
+    if [ -n "$bin" ]; then
+      validated=1
+      "$bin" run -test -config "$cfg" >/dev/null 2>&1 || "$bin" -test -config "$cfg" >/dev/null 2>&1
       [ $? -eq 0 ] && ok=0
     else
       yellow "未找到 xray 二进制,跳过校验,请自行确认配置"
@@ -445,7 +449,11 @@ PYEOF
     cp -a "$backup" "$cfg"
     return 1
   fi
-  green "配置校验通过: $cfg"
+  if [ "$validated" = "1" ]; then
+    green "配置校验通过: $cfg"
+  else
+    yellow "配置已写入(未经核心校验): $cfg"
+  fi
   return 0
 }
 
@@ -492,6 +500,32 @@ detect_running_config() { # $1=singbox|xray,从正在运行的进程命令行里
         [ -f "$dir/$name" ] && { printf '%s' "$dir/$name"; return 0; }
       done
     fi
+  done
+  return 1
+}
+
+detect_running_binary() { # $1=singbox|xray $2=配置文件路径,输出正在运行的核心二进制路径
+  local core="$1" cfg="${2:-}" d exe base a hit
+  local -a args=()
+  for d in /proc/[0-9]*; do
+    [ -r "$d/cmdline" ] || continue
+    args=()
+    mapfile -d '' -t args < "$d/cmdline" 2>/dev/null || continue
+    [ "${#args[@]}" -gt 0 ] || continue
+    exe="${args[0]}"; base="${exe##*/}"
+    case "$exe" in */warp-masque/*) continue ;; esac
+    # 进程命令行里带着正在改的配置文件,就是这个核心(名字可能叫 sb/xr 之类);
+    # 否则退回按进程名匹配
+    hit=0
+    if [ -n "$cfg" ]; then
+      for a in "${args[@]}"; do [ "$a" = "$cfg" ] && { hit=1; break; }; done
+    fi
+    [ "$hit" = "1" ] || core_exe_match "$core" "$base" || continue
+    # argv[0] 可能是相对路径或自定义名字,用 /proc/<pid>/exe 拿真实路径
+    local real
+    real="$(readlink "$d/exe" 2>/dev/null || true)"
+    [ -n "$real" ] && [ -x "$real" ] && { printf '%s' "$real"; return 0; }
+    [ -x "$exe" ] && { printf '%s' "$exe"; return 0; }
   done
   return 1
 }
