@@ -401,11 +401,79 @@ PYEOF
   return 0
 }
 
-detect_config() { # $1=singbox|xray,输出第一个存在的常见路径
+core_exe_match() { # $1=singbox|xray $2=进程名(basename)
+  if [ "$1" = "singbox" ]; then
+    case "$2" in sing-box*) return 0 ;; *) return 1 ;; esac
+  else
+    case "$2" in xray*|v2ray*) return 0 ;; *) return 1 ;; esac
+  fi
+}
+
+detect_running_config() { # $1=singbox|xray,从正在运行的进程命令行里找 -c/-config 指向的配置
+  local core="$1" d exe base cfg dir cwd a i
+  local -a args=()
+  for d in /proc/[0-9]*; do
+    [ -r "$d/cmdline" ] || continue
+    args=()
+    mapfile -d '' -t args < "$d/cmdline" 2>/dev/null || continue
+    [ "${#args[@]}" -gt 0 ] || continue
+    exe="${args[0]}"; base="${exe##*/}"
+    core_exe_match "$core" "$base" || continue
+    # 跳过本脚本自己的通道分发进程
+    case "$exe" in */warp-masque/*) continue ;; esac
+    cfg=""; dir=""
+    for ((i=1; i<${#args[@]}; i++)); do
+      a="${args[$i]}"
+      case "$a" in
+        -c|-config|--config) cfg="${args[$((i+1))]:-}" ;;
+        -c=*|-config=*|--config=*) cfg="${a#*=}" ;;
+        -C|--config-dir) dir="${args[$((i+1))]:-}" ;;
+        -C=*|--config-dir=*) dir="${a#*=}" ;;
+      esac
+    done
+    cwd="$(readlink "$d/cwd" 2>/dev/null || true)"
+    if [ -n "$cfg" ]; then
+      case "$cfg" in /*) ;; *) [ -n "$cwd" ] && cfg="$cwd/$cfg" ;; esac
+      case "$cfg" in */warp-masque/*) continue ;; esac
+      [ -f "$cfg" ] && { printf '%s' "$cfg"; return 0; }
+    fi
+    if [ -n "$dir" ]; then
+      case "$dir" in /*) ;; *) [ -n "$cwd" ] && dir="$cwd/$dir" ;; esac
+      local name
+      for name in config.json sb.json xray.json; do
+        [ -f "$dir/$name" ] && { printf '%s' "$dir/$name"; return 0; }
+      done
+    fi
+  done
+  return 1
+}
+
+detect_running_service() { # $1=singbox|xray,从运行进程的 cgroup 里找 systemd 服务名
+  local core="$1" d exe base svc
+  local -a args=()
+  for d in /proc/[0-9]*; do
+    [ -r "$d/cmdline" ] && [ -r "$d/cgroup" ] || continue
+    args=()
+    mapfile -d '' -t args < "$d/cmdline" 2>/dev/null || continue
+    [ "${#args[@]}" -gt 0 ] || continue
+    exe="${args[0]}"; base="${exe##*/}"
+    core_exe_match "$core" "$base" || continue
+    case "$exe" in */warp-masque/*) continue ;; esac
+    svc="$(grep -oE '[A-Za-z0-9_.@-]+\.service' "$d/cgroup" 2>/dev/null | grep -v '^warp-masque-router\.service$' | head -n 1)"
+    [ -n "$svc" ] && { printf '%s' "${svc%.service}"; return 0; }
+  done
+  return 1
+}
+
+detect_config() { # $1=singbox|xray,先查运行进程,再查常见路径
+  local found
+  found="$(detect_running_config "$1" || true)"
+  [ -n "$found" ] && { printf '%s' "$found"; return 0; }
   local candidates=()
   if [ "$1" = "singbox" ]; then
     candidates=(/etc/sing-box/config.json /usr/local/etc/sing-box/config.json \
-                "$HOME/sing-box/config.json" /etc/s-box/sb.json)
+                "$HOME/sing-box/config.json" /etc/s-box/sb.json \
+                /root/agsbx/sb.json "$HOME/agsbx/sb.json")
   else
     candidates=(/usr/local/etc/xray/config.json /etc/xray/config.json \
                 /usr/local/x-ui/bin/config.json /etc/v2ray/config.json)
@@ -419,7 +487,10 @@ detect_config() { # $1=singbox|xray,输出第一个存在的常见路径
 
 restart_core_service() { # $1=singbox|xray
   local svc=""
-  if [ "$1" = "singbox" ]; then
+  svc="$(detect_running_service "$1" || true)"
+  if [ -n "$svc" ]; then
+    :
+  elif [ "$1" = "singbox" ]; then
     systemctl list-unit-files 2>/dev/null | grep -q '^sing-box\.service' && svc=sing-box
   else
     if systemctl list-unit-files 2>/dev/null | grep -q '^xray\.service'; then svc=xray
@@ -446,7 +517,12 @@ patch_flow() { # $1=singbox|xray
   fi
 
   cfg="$(detect_config "$core" || true)"
-  cfg="$(ask "请输入 $label 配置文件路径" "$cfg")"
+  if [ -n "$cfg" ]; then
+    green "已自动检测到 $label 配置: $cfg"
+  else
+    yellow "未自动检测到 $label 配置(进程未运行或路径不常见)"
+    cfg="$(ask "请输入 $label 配置文件路径" "")"
+  fi
   [ -n "$cfg" ] || { red "未提供配置文件路径,跳过"; return 1; }
 
   info "选择出口通道:"
