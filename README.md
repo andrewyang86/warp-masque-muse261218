@@ -40,6 +40,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/andrewyang86/warp-masque-mus
 2. 只改节点配置接入（sing-box / Xray）
 3. 测试两个通道的出口 IP 和 Google 是否送中
 4. 卸载
+5. 出口送中时重新申请 WARP 账户（换出口 IP；两个通道都会变，双栈干净时不建议）
 
 ## 前提
 
