@@ -34,7 +34,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/andrewyang86/warp-masque-mus
 1. 一键安装 WARP（MASQUE）+ 三通道，并接入节点配置
 2. 只改节点配置接入（sing-box / Xray）
 3. 测试三个通道的出口 IP 和 Google 是否送中
-4. 卸载
+4. 卸载（自动先解除节点 WARP 接入并重启核心，再停通道服务）
 5. 出口送中时重新申请 WARP 账户（换出口 IP；三个通道都会变，双栈干净时不建议）
 6. 解除节点 WARP 接入，恢复 VPS 原出口（保留 WARP 通道，以后可再接入）
 
