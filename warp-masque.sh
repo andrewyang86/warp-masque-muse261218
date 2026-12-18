@@ -174,8 +174,14 @@ reregister_warp() {
   yellow "频繁重新申请可能被 Cloudflare 限速,新出口也不保证不送中。"
   confirm_no "确定要删除当前注册并重新申请 WARP 吗?" || { info "已取消,当前出口保持不变"; return 0; }
   warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
-  info "正在删除当前 WARP 注册..."
-  warp-cli --accept-tos registration delete || die "删除当前注册失败,原注册未动"
+  # 上次重新申请若在注册新账户时失败,当前可能已无注册;此时跳过删除直接注册,
+  # 否则 delete 报错会让重跑选项 5 永远到不了注册那一步
+  if warp-cli --accept-tos registration show >/dev/null 2>&1; then
+    info "正在删除当前 WARP 注册..."
+    warp-cli --accept-tos registration delete || die "删除当前注册失败,请稍等几分钟再试"
+  else
+    info "当前没有 WARP 注册,直接重新申请..."
+  fi
   info "正在重新申请 WARP 账户..."
   warp-cli --accept-tos registration new \
     || die "重新注册失败(可能被限速),等几分钟后重跑本脚本选 5 再试;在此之前 WARP 未连接"
