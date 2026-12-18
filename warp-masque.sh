@@ -46,6 +46,12 @@ confirm() { # confirm "提示" -> 0=yes
   case "$ans" in y|Y|yes|YES) return 0;; *) return 1;; esac
 }
 
+confirm_no() { # confirm_no "提示" -> 默认否,0=yes
+  local ans
+  ans="$(ask "$1 (y/n)" "n")"
+  case "$ans" in y|Y|yes|YES) return 0;; *) return 1;; esac
+}
+
 require_root_debian() {
   [ "$(id -u)" = "0" ] || die "请用 root 运行: sudo ./warp-masque.sh"
   [ -r /etc/os-release ] || die "无法识别系统,本脚本只支持 Debian/Ubuntu"
@@ -134,6 +140,10 @@ install_warp() {
     warp-cli --accept-tos registration new || die "WARP 注册失败,稍等几分钟再试(可能被限速)"
   fi
 
+  configure_and_connect_warp
+}
+
+configure_and_connect_warp() {
   # 先断开再改设置,确保 mode proxy 在 connect 之前生效,不接管整机路由
   warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
   warp-cli --accept-tos tunnel protocol set MASQUE || die "切换 MASQUE 协议失败"
@@ -152,6 +162,26 @@ install_warp() {
     sleep 2
   done
   die "WARP 连接超时,请运行 warp-cli status 查看状态"
+}
+
+reregister_warp() {
+  require_root_debian
+  command -v warp-cli >/dev/null 2>&1 || die "未检测到 warp-cli,请先选 1 一键安装"
+  systemctl enable --now warp-svc >/dev/null 2>&1 || die "启动 warp-svc 服务失败"
+  yellow "重新申请会删除当前 WARP 注册并换一个新出口,两个通道的出口 IP 都会变。"
+  yellow "如果双栈通道现在是干净的,重新申请后不保证还干净;只 IPv4 通道送中、"
+  yellow "双栈正常时不建议重新申请,继续用双栈通道即可。"
+  yellow "频繁重新申请可能被 Cloudflare 限速,新出口也不保证不送中。"
+  confirm_no "确定要删除当前注册并重新申请 WARP 吗?" || { info "已取消,当前出口保持不变"; return 0; }
+  warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+  info "正在删除当前 WARP 注册..."
+  warp-cli --accept-tos registration delete || die "删除当前注册失败,原注册未动"
+  info "正在重新申请 WARP 账户..."
+  warp-cli --accept-tos registration new \
+    || die "重新注册失败(可能被限速),等几分钟后重跑本脚本选 5 再试;在此之前 WARP 未连接"
+  configure_and_connect_warp
+  test_egress
+  green "重新申请完成。节点配置不用改,通道端口不变;如果新出口还是送中,不要连续反复申请,先等一段时间。"
 }
 
 singbox_version_ok() { # $1 = binary
@@ -582,6 +612,7 @@ main_menu() {
   echo "  2) 只改节点配置接入 (sing-box / Xray)"
   echo "  3) 测试两个通道的出口 IP 和 Google 是否送中"
   echo "  4) 卸载"
+  echo "  5) 出口送中时重新申请 WARP 账户 (换出口 IP)"
   echo "  0) 退出"
   case "$(ask "请输入序号" "1")" in
     1) install_all ;;
@@ -592,6 +623,7 @@ main_menu() {
       ;;
     3) test_egress ;;
     4) uninstall_all ;;
+    5) reregister_warp ;;
     *) info "已退出" ;;
   esac
 }
