@@ -23,7 +23,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/andrewyang86/warp-masque-mus
   - `127.0.0.1:40003`：只走 IPv6 WARP 出口（绝不回落 IPv4，纯 IPv4 网站无法访问）
 - 自动测试三个通道的出口 IP，并检测 Google 是否跳香港（送中）
 - 可自动把 sing-box / Xray 节点配置接上选定通道，两种核心可分别选择：
-  - 出口通道：只 IPv4 / IPv4+IPv6 双栈 / 只 IPv6
+  - 出口通道：只 IPv4 / IPv4+IPv6 双栈 / 只 IPv6 / IPv6 走 WARP + IPv4 保留 VPS 本地 IPv4
   - 套用范围：只套解锁域名（Google、YouTube、ChatGPT、Netflix 等）分流，或全部流量套 WARP
 - 改配置前自动备份，改后自动校验，校验失败自动还原
 
@@ -45,6 +45,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/andrewyang86/warp-masque-mus
 - **1) 只 IPv4**（`127.0.0.1:40001`）：只走 IPv4 WARP 出口。IPv4 出口是多人共用的 NAT 池，容易被 Google 判定为中国（送中、跳 google.com.hk），一般不推荐。
 - **2) IPv4+IPv6 双栈**（`127.0.0.1:40002`，推荐）：优先走 IPv6 出口，目标网站没有 IPv6 地址时才回落 IPv4。Google 等大网站都有 IPv6 地址，实际走的是干净的 IPv6 出口。
 - **3) 只 IPv6**（`127.0.0.1:40003`）：只走 IPv6 WARP 出口，绝不回落 IPv4，Google 看不到送中的 IPv4 出口；代价是纯 IPv4 网站直接连不上。
+- **4) IPv6 走 WARP + IPv4 保留 VPS 本地 IPv4**：按目标地址族分流，IPv6 目标走只 IPv6 通道（`127.0.0.1:40003`），IPv4 目标用 VPS 原 IPv4 直连。双栈网站优先解析 IPv6、走干净的 WARP IPv6 出口，纯 IPv4 网站保留 VPS 原 IP，不经过容易送中的 WARP IPv4 池。
 
 切换通道不用重装 WARP：重新运行一键命令，选 **2**（只改节点配置接入），选核心后通道选对应序号，范围选 **1**（只套解锁域名）或 **2**（全部流量），最后确认重启核心服务。脚本会自动把通道分发服务刷新到最新版本，老版本安装的机器也能直接切到只 IPv6 通道。
 
