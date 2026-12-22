@@ -635,6 +635,40 @@ refresh_router_if_installed() {
   fi
 }
 
+check_channel_before_patch() { # $1=channel;接入前先测通道,坏通道不接入,避免节点全断
+  local port ip ip4 try
+  case "$1" in
+    v4) port=$V4_PORT ;;
+    v6) port=$V6_PORT ;;
+    family) port=$FAMILY_PORT ;;
+    *) port=$DUAL_PORT ;;
+  esac
+  ip=""
+  for try in 1 2; do
+    ip="$(curl -s --max-time 8 --socks5-hostname "127.0.0.1:$port" https://api64.ipify.org 2>/dev/null)"
+    [ -n "$ip" ] && break
+    sleep 2
+  done
+  if [ -z "$ip" ]; then
+    red "通道 127.0.0.1:$port 测试失败:拿不到出口 IP,先不接入,节点配置保持原样。"
+    yellow "可先选菜单 3 测四个通道,或选菜单 6 解除接入恢复直连;确认是测试站点问题时才继续。"
+    confirm_no "仍要把节点接入这个通道吗?"
+    return $?
+  fi
+  green "通道 127.0.0.1:$port 测试通过,出口 IP: $ip"
+  if [ "$1" = "family" ]; then
+    ip4="$(curl -s --max-time 8 --socks5-hostname "127.0.0.1:$port" https://api.ipify.org 2>/dev/null)"
+    if [ -n "$ip4" ]; then
+      green "family 通道 IPv4 直连测试通过,出口 IP: $ip4 (应为 VPS 原 IPv4)"
+    else
+      red "family 通道 IPv4 直连测试失败:纯 IPv4 网站会打不开,先不接入,节点配置保持原样。"
+      confirm_no "仍要把节点接入这个通道吗?"
+      return $?
+    fi
+  fi
+  return 0
+}
+
 patch_flow() { # $1=singbox|xray
   local core="$1" label cfg channel scope
   [ "$core" = "singbox" ] && label="sing-box" || label="Xray"
@@ -676,6 +710,7 @@ patch_flow() { # $1=singbox|xray
   esac
 
   refresh_router_if_installed
+  check_channel_before_patch "$channel" || { yellow "已跳过 $label 接入,配置未改动。"; return 1; }
   patch_config "$core" "$cfg" "$channel" "$scope" && restart_core_service "$core"
 }
 
