@@ -265,8 +265,8 @@ write_router_config() {
       { "inbound": "in-v6", "action": "resolve", "server": "dns-warp", "strategy": "ipv6_only" },
       { "inbound": "in-v6", "outbound": "warp" },
       { "inbound": "in-family", "action": "resolve", "server": "dns-warp", "strategy": "prefer_ipv6" },
-      { "inbound": "in-family", "ip_version": 6, "outbound": "warp" },
-      { "inbound": "in-family", "ip_version": 4, "outbound": "direct" }
+      { "inbound": "in-family", "ip_cidr": ["::/0"], "outbound": "warp" },
+      { "inbound": "in-family", "ip_cidr": ["0.0.0.0/0"], "outbound": "direct" }
     ],
     "final": "block"
   }
