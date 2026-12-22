@@ -337,7 +337,7 @@ core = os.environ["CORE"]; cfg_path = os.environ["CFG"]
 channel = os.environ["CHANNEL"]; scope = os.environ["SCOPE"]
 v4_port = int(os.environ["V4_PORT"]); dual_port = int(os.environ["DUAL_PORT"]); v6_port = int(os.environ["V6_PORT"])
 domains = os.environ["DOMAINS"].split()
-chosen = {"v4": "warp-masque-v4", "v6": "warp-masque-v6"}.get(channel, "warp-masque-dual")
+chosen = {"v4": "warp-masque-v4", "v6": "warp-masque-v6", "family": "warp-masque-v6"}.get(channel, "warp-masque-dual")
 TAGS = ("warp-masque-v4", "warp-masque-dual", "warp-masque-v6")
 
 try:
@@ -361,6 +361,11 @@ if core == "singbox":
     route = cfg.setdefault("route", {})
     rules = route.setdefault("rules", [])
     rules[:] = [r for r in rules if r.get("outbound") not in TAGS]
+    # 清掉上次 family 模式留下的 IPv4 直连规则和旧版 DNS 直连规则,避免重复/残留
+    rules[:] = [r for r in rules if r not in (
+        {"ip_version": 4, "outbound": "direct"},
+        {"domain_suffix": domains, "ip_version": 4, "outbound": "direct"},
+        {"network": "udp", "port": [53], "outbound": "direct"})]
     # 插到 sniff / hijack-dns 等前置规则之后
     idx = 0
     while idx < len(rules) and rules[idx].get("action") in ("sniff", "hijack-dns", "resolve"):
@@ -373,16 +378,35 @@ if core == "singbox":
             return (r.get("outbound") == "direct"
                     and cidrs & {"::/0", "0.0.0.0/0"}
                     and set(r.keys()) <= {"ip_cidr", "outbound", "action"})
-        rules[:] = [r for r in rules if not is_catchall_direct(r)]
+        if channel != "family":
+            rules[:] = [r for r in rules if not is_catchall_direct(r)]
         if not any(r.get("ip_is_private") is True and r.get("outbound") == "direct" for r in rules):
             rules.insert(idx, {"ip_is_private": True, "outbound": "direct"})
-        route["final"] = chosen
+            idx += 1
+        if channel == "family":
+            # IPv6 目标走 WARP 只IPv6通道,IPv4 目标保留 VPS 本地 IPv4 直连。
+            # 需要先把域名解析成 IP 才能按地址族分流,没有 resolve 规则时补一条
+            if not any(r.get("action") == "resolve" for r in rules):
+                rules.insert(idx, {"action": "resolve", "strategy": "prefer_ipv6"})
+                idx += 1
+            rules.insert(idx, {"ip_version": 6, "outbound": chosen})
+            rules.insert(idx + 1, {"ip_version": 4, "outbound": "direct"})
+            route["final"] = "direct"
+        else:
+            route["final"] = chosen
     else:
         # 上次选过"全部流量"时 final 还指向 WARP 通道,不改回来的话
         # 这次选"只套解锁域名"也不会生效,全部流量仍走 WARP
         if route.get("final") in TAGS:
             route["final"] = "direct"
-        rules.insert(idx, {"domain_suffix": domains, "outbound": chosen})
+        if channel == "family":
+            if not any(r.get("action") == "resolve" for r in rules):
+                rules.insert(idx, {"action": "resolve", "strategy": "prefer_ipv6"})
+                idx += 1
+            rules.insert(idx, {"domain_suffix": domains, "ip_version": 6, "outbound": chosen})
+            rules.insert(idx + 1, {"domain_suffix": domains, "ip_version": 4, "outbound": "direct"})
+        else:
+            rules.insert(idx, {"domain_suffix": domains, "outbound": chosen})
 else:  # xray
     outbounds = cfg.setdefault("outbounds", [])
     outbounds[:] = [o for o in outbounds if o.get("tag") not in TAGS]
@@ -397,6 +421,11 @@ else:  # xray
     routing = cfg.setdefault("routing", {})
     rules = routing.setdefault("rules", [])
     rules[:] = [r for r in rules if r.get("outboundTag") not in TAGS]
+    rules[:] = [r for r in rules if r not in (
+        {"type": "field", "ip": ["0.0.0.0/0"], "outboundTag": "direct"},
+        {"type": "field", "domain": ["domain:" + d for d in domains],
+         "ip": ["0.0.0.0/0"], "outboundTag": "direct"},
+        {"type": "field", "network": "udp", "port": "53", "outboundTag": "direct"})]
     idx = 0
     while idx < len(rules) and (rules[idx].get("outboundTag") == "api"
                                 or "api" in (rules[idx].get("inboundTag") or [])):
@@ -410,11 +439,28 @@ else:  # xray
         if private_rule in rules:
             rules.remove(private_rule)
         rules.insert(idx, private_rule)
-        rules.insert(idx + 1, {"type": "field", "network": "tcp,udp", "outboundTag": chosen})
+        if channel == "family":
+            # IPv6 目标走 WARP,IPv4 目标保留 VPS 本地 IPv4 直连;
+            # IPOnDemand 让域名先解析成 IP 再按地址族匹配
+            routing["domainStrategy"] = "IPOnDemand"
+            rules.insert(idx + 1, {"type": "field", "ip": ["::/0"], "outboundTag": chosen})
+            rules.insert(idx + 2, {"type": "field", "ip": ["0.0.0.0/0"],
+                                   "outboundTag": "direct"})
+        else:
+            rules.insert(idx + 1, {"type": "field", "network": "tcp,udp", "outboundTag": chosen})
     else:
-        rules.insert(idx, {"type": "field",
-                           "domain": ["domain:" + d for d in domains],
-                           "outboundTag": chosen})
+        if channel == "family":
+            routing["domainStrategy"] = "IPOnDemand"
+            rules.insert(idx, {"type": "field",
+                               "domain": ["domain:" + d for d in domains],
+                               "ip": ["::/0"], "outboundTag": chosen})
+            rules.insert(idx + 1, {"type": "field",
+                                   "domain": ["domain:" + d for d in domains],
+                                   "ip": ["0.0.0.0/0"], "outboundTag": "direct"})
+        else:
+            rules.insert(idx, {"type": "field",
+                               "domain": ["domain:" + d for d in domains],
+                               "outboundTag": chosen})
 
 with open(cfg_path, "w", encoding="utf-8") as f:
     json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -628,9 +674,11 @@ patch_flow() { # $1=singbox|xray
   info "  1) 只 IPv4 WARP 出口"
   info "  2) IPv4+IPv6 双栈 WARP 出口 (推荐,优先 IPv6,无 IPv6 时回落 IPv4)"
   info "  3) 只 IPv6 WARP 出口 (绝不回落 IPv4,纯 IPv4 网站无法访问)"
+  info "  4) IPv6 走 WARP + IPv4 保留 VPS 本地 IPv4 (双栈网站走干净 IPv6,纯 IPv4 网站用 VPS 原 IP)"
   case "$(ask "请输入序号" "2")" in
     1) channel=v4 ;;
     3) channel=v6 ;;
+    4) channel=family ;;
     *) channel=dual ;;
   esac
 
@@ -667,12 +715,25 @@ def is_warp(tag):
 cfg["outbounds"] = [o for o in cfg.get("outbounds", []) if not is_warp(o.get("tag"))]
 if core == "singbox":
     route = cfg.setdefault("route", {})
-    route["rules"] = [r for r in route.get("rules", []) if not is_warp(r.get("outbound"))]
+    # 连同 family 模式的 IPv4 直连规则和旧版 DNS 直连规则一起移除,恢复原样
+    route["rules"] = [r for r in route.get("rules", [])
+                      if not is_warp(r.get("outbound"))
+                      and r != {"ip_version": 4, "outbound": "direct"}
+                      and r != {"network": "udp", "port": [53], "outbound": "direct"}
+                      and not (r.get("ip_version") == 4 and r.get("outbound") == "direct"
+                               and "domain_suffix" in r)]
     if is_warp(route.get("final")):
         route["final"] = "direct"
 else:
     routing = cfg.setdefault("routing", {})
-    routing["rules"] = [r for r in routing.get("rules", []) if not is_warp(r.get("outboundTag"))]
+    routing["rules"] = [r for r in routing.get("rules", [])
+                        if not is_warp(r.get("outboundTag"))
+                        and r != {"type": "field", "ip": ["0.0.0.0/0"],
+                                  "outboundTag": "direct"}
+                        and r != {"type": "field", "network": "udp", "port": "53",
+                                  "outboundTag": "direct"}
+                        and not (r.get("ip") == ["0.0.0.0/0"]
+                                 and r.get("outboundTag") == "direct" and "domain" in r)]
 
 with open(cfg_path, "w", encoding="utf-8") as f:
     json.dump(cfg, f, ensure_ascii=False, indent=2)
