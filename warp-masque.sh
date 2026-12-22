@@ -8,6 +8,7 @@
 #        127.0.0.1:40001  只走 IPv4 WARP 出口
 #        127.0.0.1:40002  IPv4+IPv6 双栈 WARP 出口 (优先 IPv6,无 AAAA 时回落 IPv4)
 #        127.0.0.1:40003  只走 IPv6 WARP 出口 (绝不回落 IPv4,纯 IPv4 网站无法访问)
+#        127.0.0.1:40004  IPv6 走 WARP + IPv4 保留 VPS 本地 IPv4 (域名在通道内经 WARP 解析)
 #   3. 可选:自动把你的 sing-box / Xray 节点配置接上选定通道
 #      (改前自动备份,改后自动校验,校验失败自动还原)
 #
@@ -19,6 +20,7 @@ WARP_PORT=40000
 V4_PORT=40001
 DUAL_PORT=40002
 V6_PORT=40003
+FAMILY_PORT=40004
 STATE_DIR=/etc/warp-masque
 ROUTER_BIN_DIR=/usr/local/lib/warp-masque
 ROUTER_CONFIG="$STATE_DIR/router.json"
@@ -85,11 +87,11 @@ port_owner() { # 输出占用端口的进程名(可能为空)
 
 check_ports() {
   local port owner
-  for port in "$WARP_PORT" "$V4_PORT" "$DUAL_PORT" "$V6_PORT"; do
+  for port in "$WARP_PORT" "$V4_PORT" "$DUAL_PORT" "$V6_PORT" "$FAMILY_PORT"; do
     owner="$(port_owner "$port")"
     [ -z "$owner" ] && continue
     case "$port:$owner" in
-      "$WARP_PORT":warp-svc|"$V4_PORT":sing-box|"$DUAL_PORT":sing-box|"$V6_PORT":sing-box) : ;;
+      "$WARP_PORT":warp-svc|"$V4_PORT":sing-box|"$DUAL_PORT":sing-box|"$V6_PORT":sing-box|"$FAMILY_PORT":sing-box) : ;;
       *) die "端口 $port 已被进程 $owner 占用,请先停掉它再运行本脚本" ;;
     esac
   done
@@ -244,7 +246,8 @@ write_router_config() {
   "inbounds": [
     { "type": "socks", "tag": "in-v4",   "listen": "127.0.0.1", "listen_port": $V4_PORT },
     { "type": "socks", "tag": "in-dual", "listen": "127.0.0.1", "listen_port": $DUAL_PORT },
-    { "type": "socks", "tag": "in-v6",   "listen": "127.0.0.1", "listen_port": $V6_PORT }
+    { "type": "socks", "tag": "in-v6",   "listen": "127.0.0.1", "listen_port": $V6_PORT },
+    { "type": "socks", "tag": "in-family", "listen": "127.0.0.1", "listen_port": $FAMILY_PORT }
   ],
   "outbounds": [
     { "type": "socks", "tag": "warp", "server": "127.0.0.1", "server_port": $WARP_PORT, "version": "5" },
@@ -260,7 +263,10 @@ write_router_config() {
       { "inbound": "in-dual", "outbound": "warp" },
       { "inbound": "in-v6", "ip_version": 4, "action": "reject" },
       { "inbound": "in-v6", "action": "resolve", "server": "dns-warp", "strategy": "ipv6_only" },
-      { "inbound": "in-v6", "outbound": "warp" }
+      { "inbound": "in-v6", "outbound": "warp" },
+      { "inbound": "in-family", "action": "resolve", "server": "dns-warp", "strategy": "prefer_ipv6" },
+      { "inbound": "in-family", "ip_version": 6, "outbound": "warp" },
+      { "inbound": "in-family", "ip_version": 4, "outbound": "direct" }
     ],
     "final": "block"
   }
@@ -297,11 +303,12 @@ EOF
   green "  只 IPv4 出口      -> socks5://127.0.0.1:$V4_PORT"
   green "  IPv4+IPv6 双栈出口 -> socks5://127.0.0.1:$DUAL_PORT"
   green "  只 IPv6 出口      -> socks5://127.0.0.1:$V6_PORT"
+  green "  IPv6 WARP+IPv4本地 -> socks5://127.0.0.1:$FAMILY_PORT"
 }
 
 test_egress() {
   local name port ip google
-  for pair in "只IPv4通道:$V4_PORT" "双栈通道:$DUAL_PORT" "只IPv6通道:$V6_PORT"; do
+  for pair in "只IPv4通道:$V4_PORT" "双栈通道:$DUAL_PORT" "只IPv6通道:$V6_PORT" "IPv6WARP+IPv4本地通道:$FAMILY_PORT"; do
     name="${pair%%:*}"; port="${pair##*:}"
     ip="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$port" https://api64.ipify.org 2>/dev/null)"
     google="$(curl -s --max-time 10 -o /dev/null -D - -A 'Mozilla/5.0' \
@@ -330,15 +337,15 @@ patch_config() {
   info "已备份: $backup"
 
   if ! CORE="$core" CFG="$cfg" CHANNEL="$channel" SCOPE="$scope" \
-       V4_PORT="$V4_PORT" DUAL_PORT="$DUAL_PORT" V6_PORT="$V6_PORT" DOMAINS="$UNLOCK_DOMAINS" python3 - <<'PYEOF'
+       V4_PORT="$V4_PORT" DUAL_PORT="$DUAL_PORT" V6_PORT="$V6_PORT" FAMILY_PORT="$FAMILY_PORT" DOMAINS="$UNLOCK_DOMAINS" python3 - <<'PYEOF'
 import json, os, sys
 
 core = os.environ["CORE"]; cfg_path = os.environ["CFG"]
 channel = os.environ["CHANNEL"]; scope = os.environ["SCOPE"]
-v4_port = int(os.environ["V4_PORT"]); dual_port = int(os.environ["DUAL_PORT"]); v6_port = int(os.environ["V6_PORT"])
+v4_port = int(os.environ["V4_PORT"]); dual_port = int(os.environ["DUAL_PORT"]); v6_port = int(os.environ["V6_PORT"]); family_port = int(os.environ["FAMILY_PORT"])
 domains = os.environ["DOMAINS"].split()
-chosen = {"v4": "warp-masque-v4", "v6": "warp-masque-v6", "family": "warp-masque-v6"}.get(channel, "warp-masque-dual")
-TAGS = ("warp-masque-v4", "warp-masque-dual", "warp-masque-v6")
+chosen = {"v4": "warp-masque-v4", "v6": "warp-masque-v6", "family": "warp-masque-family"}.get(channel, "warp-masque-dual")
+TAGS = ("warp-masque-v4", "warp-masque-dual", "warp-masque-v6", "warp-masque-family")
 
 try:
     with open(cfg_path, encoding="utf-8") as f:
@@ -358,6 +365,8 @@ if core == "singbox":
                       "server": "127.0.0.1", "server_port": dual_port, "version": "5"})
     outbounds.append({"type": "socks", "tag": "warp-masque-v6",
                       "server": "127.0.0.1", "server_port": v6_port, "version": "5"})
+    outbounds.append({"type": "socks", "tag": "warp-masque-family",
+                      "server": "127.0.0.1", "server_port": family_port, "version": "5"})
     route = cfg.setdefault("route", {})
     rules = route.setdefault("rules", [])
     rules[:] = [r for r in rules if r.get("outbound") not in TAGS]
@@ -365,7 +374,8 @@ if core == "singbox":
     rules[:] = [r for r in rules if r not in (
         {"ip_version": 4, "outbound": "direct"},
         {"domain_suffix": domains, "ip_version": 4, "outbound": "direct"},
-        {"network": "udp", "port": [53], "outbound": "direct"})]
+        {"network": "udp", "port": [53], "outbound": "direct"},
+        {"action": "resolve", "strategy": "prefer_ipv6"})]
     # 插到 sniff / hijack-dns 等前置规则之后
     idx = 0
     while idx < len(rules) and rules[idx].get("action") in ("sniff", "hijack-dns", "resolve"):
@@ -378,35 +388,19 @@ if core == "singbox":
             return (r.get("outbound") == "direct"
                     and cidrs & {"::/0", "0.0.0.0/0"}
                     and set(r.keys()) <= {"ip_cidr", "outbound", "action"})
-        if channel != "family":
-            rules[:] = [r for r in rules if not is_catchall_direct(r)]
+        rules[:] = [r for r in rules if not is_catchall_direct(r)]
         if not any(r.get("ip_is_private") is True and r.get("outbound") == "direct" for r in rules):
             rules.insert(idx, {"ip_is_private": True, "outbound": "direct"})
             idx += 1
-        if channel == "family":
-            # IPv6 目标走 WARP 只IPv6通道,IPv4 目标保留 VPS 本地 IPv4 直连。
-            # 需要先把域名解析成 IP 才能按地址族分流,没有 resolve 规则时补一条
-            if not any(r.get("action") == "resolve" for r in rules):
-                rules.insert(idx, {"action": "resolve", "strategy": "prefer_ipv6"})
-                idx += 1
-            rules.insert(idx, {"ip_version": 6, "outbound": chosen})
-            rules.insert(idx + 1, {"ip_version": 4, "outbound": "direct"})
-            route["final"] = "direct"
-        else:
-            route["final"] = chosen
+        # family 通道在分发器内经 WARP 解析域名再按地址族分流,
+        # 节点核心不做 resolve,避免用 VPS 本地 DNS 解析而泄露原 IP
+        route["final"] = chosen
     else:
         # 上次选过"全部流量"时 final 还指向 WARP 通道,不改回来的话
         # 这次选"只套解锁域名"也不会生效,全部流量仍走 WARP
         if route.get("final") in TAGS:
             route["final"] = "direct"
-        if channel == "family":
-            if not any(r.get("action") == "resolve" for r in rules):
-                rules.insert(idx, {"action": "resolve", "strategy": "prefer_ipv6"})
-                idx += 1
-            rules.insert(idx, {"domain_suffix": domains, "ip_version": 6, "outbound": chosen})
-            rules.insert(idx + 1, {"domain_suffix": domains, "ip_version": 4, "outbound": "direct"})
-        else:
-            rules.insert(idx, {"domain_suffix": domains, "outbound": chosen})
+        rules.insert(idx, {"domain_suffix": domains, "outbound": chosen})
 else:  # xray
     outbounds = cfg.setdefault("outbounds", [])
     outbounds[:] = [o for o in outbounds if o.get("tag") not in TAGS]
@@ -418,6 +412,8 @@ else:  # xray
                       "settings": {"servers": [{"address": "127.0.0.1", "port": dual_port}]}})
     outbounds.append({"tag": "warp-masque-v6", "protocol": "socks",
                       "settings": {"servers": [{"address": "127.0.0.1", "port": v6_port}]}})
+    outbounds.append({"tag": "warp-masque-family", "protocol": "socks",
+                      "settings": {"servers": [{"address": "127.0.0.1", "port": family_port}]}})
     routing = cfg.setdefault("routing", {})
     rules = routing.setdefault("rules", [])
     rules[:] = [r for r in rules if r.get("outboundTag") not in TAGS]
@@ -439,28 +435,17 @@ else:  # xray
         if private_rule in rules:
             rules.remove(private_rule)
         rules.insert(idx, private_rule)
-        if channel == "family":
-            # IPv6 目标走 WARP,IPv4 目标保留 VPS 本地 IPv4 直连;
-            # IPOnDemand 让域名先解析成 IP 再按地址族匹配
-            routing["domainStrategy"] = "IPOnDemand"
-            rules.insert(idx + 1, {"type": "field", "ip": ["::/0"], "outboundTag": chosen})
-            rules.insert(idx + 2, {"type": "field", "ip": ["0.0.0.0/0"],
-                                   "outboundTag": "direct"})
-        else:
-            rules.insert(idx + 1, {"type": "field", "network": "tcp,udp", "outboundTag": chosen})
+        # family 分流在分发器内完成;旧版 family 写入的 IPOnDemand 会让
+        # Xray 用本地 DNS 先解析域名(泄露 VPS 原 IP),恢复为默认 AsIs
+        if routing.get("domainStrategy") == "IPOnDemand":
+            routing["domainStrategy"] = "AsIs"
+        rules.insert(idx + 1, {"type": "field", "network": "tcp,udp", "outboundTag": chosen})
     else:
-        if channel == "family":
-            routing["domainStrategy"] = "IPOnDemand"
-            rules.insert(idx, {"type": "field",
-                               "domain": ["domain:" + d for d in domains],
-                               "ip": ["::/0"], "outboundTag": chosen})
-            rules.insert(idx + 1, {"type": "field",
-                                   "domain": ["domain:" + d for d in domains],
-                                   "ip": ["0.0.0.0/0"], "outboundTag": "direct"})
-        else:
-            rules.insert(idx, {"type": "field",
-                               "domain": ["domain:" + d for d in domains],
-                               "outboundTag": chosen})
+        if routing.get("domainStrategy") == "IPOnDemand":
+            routing["domainStrategy"] = "AsIs"
+        rules.insert(idx, {"type": "field",
+                           "domain": ["domain:" + d for d in domains],
+                           "outboundTag": chosen})
 
 with open(cfg_path, "w", encoding="utf-8") as f:
     json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -720,12 +705,15 @@ if core == "singbox":
                       if not is_warp(r.get("outbound"))
                       and r != {"ip_version": 4, "outbound": "direct"}
                       and r != {"network": "udp", "port": [53], "outbound": "direct"}
+                      and r != {"action": "resolve", "strategy": "prefer_ipv6"}
                       and not (r.get("ip_version") == 4 and r.get("outbound") == "direct"
                                and "domain_suffix" in r)]
     if is_warp(route.get("final")):
         route["final"] = "direct"
 else:
     routing = cfg.setdefault("routing", {})
+    if routing.get("domainStrategy") == "IPOnDemand":
+        routing["domainStrategy"] = "AsIs"
     routing["rules"] = [r for r in routing.get("rules", [])
                         if not is_warp(r.get("outboundTag"))
                         and r != {"type": "field", "ip": ["0.0.0.0/0"],
@@ -829,10 +817,11 @@ main_menu() {
   echo "  只IPv4通道: 127.0.0.1:$V4_PORT"
   echo "  双栈通道  : 127.0.0.1:$DUAL_PORT"
   echo "  只IPv6通道: 127.0.0.1:$V6_PORT"
+  echo "  IPv6WARP+IPv4本地通道: 127.0.0.1:$FAMILY_PORT"
   echo "==============================================="
-  echo "  1) 一键安装 WARP(MASQUE) + 三通道,并接入节点配置"
+  echo "  1) 一键安装 WARP(MASQUE) + 四通道,并接入节点配置"
   echo "  2) 只改节点配置接入 (sing-box / Xray)"
-  echo "  3) 测试三个通道的出口 IP 和 Google 是否送中"
+  echo "  3) 测试四个通道的出口 IP 和 Google 是否送中"
   echo "  4) 卸载 (自动先解除节点 WARP 接入,再停通道)"
   echo "  5) 出口送中时重新申请 WARP 账户 (换出口 IP)"
   echo "  6) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
