@@ -856,7 +856,7 @@ install_all() {
   install_router_service
   test_egress
   echo
-  green "安装完毕。节点尚未接入 WARP,需要接入时输入 wm 打开菜单,选 2 逐项接入,或选 3 快捷接入。"
+  green "安装完毕。节点尚未接入 WARP,已回到菜单:选 2 逐项接入,或选 3 快捷接入;选 0 退出。"
 }
 
 uninstall_all() {
@@ -889,6 +889,7 @@ uninstall_all() {
 
 main_menu() {
   install_shortcut
+  while true; do
   echo "==============================================="
   echo "  纯IPv4 VPS + MASQUE WARP 出口脚本"
   echo "  只IPv4通道: 127.0.0.1:$V4_PORT"
@@ -924,8 +925,11 @@ main_menu() {
       confirm "解除 sing-box 的 WARP 接入吗?" && unpatch_flow singbox
       confirm "解除 Xray 的 WARP 接入吗?" && unpatch_flow xray
       ;;
-    *) info "已退出" ;;
+    0) info "已退出"; break ;;
+    *) yellow "无效序号,请重新选择" ;;
   esac
+  echo
+  done
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
