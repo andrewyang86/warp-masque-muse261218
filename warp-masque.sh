@@ -24,6 +24,7 @@ FAMILY_PORT=40004
 STATE_DIR=/etc/warp-masque
 ROUTER_BIN_DIR=/usr/local/lib/warp-masque
 ROUTER_CONFIG="$STATE_DIR/router.json"
+IP_HISTORY_FILE="${WARP_IP_HISTORY_FILE:-$STATE_DIR/ip-history.log}"
 ROUTER_SERVICE=warp-masque-router
 UNLOCK_DOMAINS="google.com googleapis.com gstatic.com youtube.com googlevideo.com ytimg.com chatgpt.com openai.com oaistatic.com oaiusercontent.com netflix.com nflxvideo.net nflximg.net disneyplus.com"
 SCRIPT_URL="https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh"
@@ -225,6 +226,7 @@ reregister_warp() {
     || die "重新注册失败(可能被限速),等几分钟后重跑本脚本选 6 再试;在此之前 WARP 未连接"
   configure_and_connect_warp
   test_egress
+  record_current_ipv6_unmarked "选项6重新申请账号"
   green "重新申请完成。节点配置不用改,通道端口不变;如果新出口还是送中,不要连续反复申请,先等一段时间。"
 }
 
@@ -338,6 +340,46 @@ EOF
   green "  IPv4+IPv6 双栈出口 -> socks5://127.0.0.1:$DUAL_PORT"
   green "  只 IPv6 出口      -> socks5://127.0.0.1:$V6_PORT"
   green "  IPv6 WARP+IPv4本地 -> socks5://127.0.0.1:$FAMILY_PORT"
+}
+
+record_ip_history() { # record_ip_history <通道> <出口IP> <Google结果>
+  mkdir -p "$(dirname "$IP_HISTORY_FILE")" 2>/dev/null || return 0
+  printf '%s\t%s\t%s\t%s\n' "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S 北京时间(UTC+8)')" "$1" "${2:-获取失败}" "$3" \
+    >> "$IP_HISTORY_FILE" 2>/dev/null || true
+}
+
+show_ip_history() {
+  if [ -s "$IP_HISTORY_FILE" ]; then
+    info "最近 50 条出口 IP 记录 ($IP_HISTORY_FILE):"
+    tail -n 50 "$IP_HISTORY_FILE"
+  else
+    yellow "还没有出口 IP 记录。选 1、4 或 6 后会自动记录当次 IPv6(未标记),选 9 可手动标记 y/n。"
+  fi
+}
+
+record_current_ipv6_unmarked() { # $1 = 来源(选项1安装/重连、选项4测试 或 选项6重新申请账号);只记录地址,不做 y/n 标记
+  local v6
+  v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
+  record_ip_history "$1" "$v6" "未标记"
+  info "已记录本次 IPv6 出口(未标记): ${v6:-获取失败}。需要标记时选 9。"
+}
+
+mark_current_ipv6() {
+  local v6 ans mark
+  v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
+  if [ -z "$v6" ]; then
+    yellow "获取不到目前的 IPv6 出口,请先确认 WARP 和双栈通道正常(选 4 测试)。"
+    return 0
+  fi
+  info "目前的 IPv6 出口: $v6"
+  ans="$(ask "这个 IPv6 目前不送中吗? y=不送中/可用 n=送中/不可用 (y/n)" "")"
+  case "$ans" in
+    y|Y|yes|YES) mark="手动标记:y,不送中/可用" ;;
+    n|N|no|NO) mark="手动标记:n,送中/不可用" ;;
+    *) yellow "未输入 y 或 n,已取消标记。"; return 0 ;;
+  esac
+  record_ip_history "手动标记IPv6" "$v6" "$mark"
+  green "已记录: $v6 -> $mark"
 }
 
 test_egress() {
@@ -858,6 +900,7 @@ install_all() {
   write_router_config
   install_router_service
   test_egress
+  record_current_ipv6_unmarked "选项1安装/重连"
   echo
   green "安装完毕。节点尚未接入 WARP,已回到菜单:选 2 逐项接入,或选 3 快捷接入;选 0 退出。"
 }
@@ -907,6 +950,8 @@ main_menu() {
   echo "  5) 卸载 (自动先解除节点 WARP 接入,再停通道)"
   echo "  6) 出口送中时重新申请 WARP 账户 (换出口 IP)"
   echo "  7) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
+  echo "  8) 查看 IPv6 记录 (选项1/4/6自动记录未标记 + 我的手动标记,最近 50 条)"
+  echo "  9) 标记目前的 IPv6 (询问 y=不送中 / n=送中,并记录)"
   echo "  0) 退出"
   case "$(ask "请输入序号" "1")" in
     1) install_all ;;
@@ -920,7 +965,7 @@ main_menu() {
       patch_flow singbox quick
       patch_flow xray quick
       ;;
-    4) test_egress ;;
+    4) test_egress; record_current_ipv6_unmarked "选项4测试" ;;
     5) uninstall_all ;;
     6) reregister_warp ;;
     7)
@@ -928,6 +973,8 @@ main_menu() {
       confirm "解除 sing-box 的 WARP 接入吗?" && unpatch_flow singbox
       confirm "解除 Xray 的 WARP 接入吗?" && unpatch_flow xray
       ;;
+    8) show_ip_history ;;
+    9) mark_current_ipv6 ;;
     0) info "已退出"; break ;;
     *) yellow "无效序号,请重新选择" ;;
   esac
