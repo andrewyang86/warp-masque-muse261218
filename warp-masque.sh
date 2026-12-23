@@ -856,10 +856,7 @@ install_all() {
   install_router_service
   test_egress
   echo
-  if confirm "现在把 sing-box 节点配置接上 WARP 通道吗?"; then patch_flow singbox; fi
-  if confirm "现在把 Xray 节点配置接上 WARP 通道吗?"; then patch_flow xray; fi
-  echo
-  green "完成。以后随时可重跑本脚本选 4 测出口、选 2 改接入配置、选 3 快捷接入。"
+  green "安装完毕。节点尚未接入 WARP,需要接入时输入 wm 打开菜单,选 2 逐项接入,或选 3 快捷接入。"
 }
 
 uninstall_all() {
@@ -899,7 +896,7 @@ main_menu() {
   echo "  只IPv6通道: 127.0.0.1:$V6_PORT"
   echo "  IPv6WARP+IPv4本地通道: 127.0.0.1:$FAMILY_PORT"
   echo "==============================================="
-  echo "  1) 一键安装 WARP(MASQUE) + 四通道,并接入节点配置"
+  echo "  1) 一键安装 WARP(MASQUE) + 四通道 (只安装,不接入节点)"
   echo "  2) 只改节点配置接入 (sing-box / Xray,逐项选择通道和范围)"
   echo "  3) 快捷接入 (sing-box + Xray 直接套双栈 WARP,全部流量,自动重启)"
   echo "  4) 测试四个通道的出口 IP 和 Google 是否送中"
