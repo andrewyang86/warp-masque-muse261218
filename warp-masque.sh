@@ -669,7 +669,7 @@ check_channel_before_patch() { # $1=channel;接入前先测通道,坏通道不�
   return 0
 }
 
-patch_flow() { # $1=singbox|xray
+patch_flow() { # $1=singbox|xray $2=quick 时快捷接入:双栈通道+全部流量+自动重启,不再逐项询问
   local core="$1" label cfg channel scope
   [ "$core" = "singbox" ] && label="sing-box" || label="Xray"
 
@@ -689,29 +689,39 @@ patch_flow() { # $1=singbox|xray
   fi
   [ -n "$cfg" ] || { red "未提供配置文件路径,跳过"; return 1; }
 
-  info "选择出口通道:"
-  info "  1) 只 IPv4 WARP 出口"
-  info "  2) IPv4+IPv6 双栈 WARP 出口 (推荐,优先 IPv6,无 IPv6 时回落 IPv4)"
-  info "  3) 只 IPv6 WARP 出口 (绝不回落 IPv4,纯 IPv4 网站无法访问)"
-  info "  4) IPv6 走 WARP + IPv4 保留 VPS 本地 IPv4 (双栈网站走干净 IPv6,纯 IPv4 网站用 VPS 原 IP)"
-  case "$(ask "请输入序号" "2")" in
-    1) channel=v4 ;;
-    3) channel=v6 ;;
-    4) channel=family ;;
-    *) channel=dual ;;
-  esac
+  if [ "${2:-}" = "quick" ]; then
+    channel=dual
+    scope=all
+    info "$label 快捷接入:双栈 WARP 出口 (IPv4+IPv6) + 全部流量"
+  else
+    info "选择出口通道:"
+    info "  1) 只 IPv4 WARP 出口"
+    info "  2) IPv4+IPv6 双栈 WARP 出口 (推荐,优先 IPv6,无 IPv6 时回落 IPv4)"
+    info "  3) 只 IPv6 WARP 出口 (绝不回落 IPv4,纯 IPv4 网站无法访问)"
+    info "  4) IPv6 走 WARP + IPv4 保留 VPS 本地 IPv4 (双栈网站走干净 IPv6,纯 IPv4 网站用 VPS 原 IP)"
+    case "$(ask "请输入序号" "2")" in
+      1) channel=v4 ;;
+      3) channel=v6 ;;
+      4) channel=family ;;
+      *) channel=dual ;;
+    esac
 
-  info "选择套 WARP 的范围:"
-  info "  1) 只套解锁域名 (Google/ChatGPT/Netflix 等,推荐)"
-  info "  2) 全部流量都套 WARP"
-  case "$(ask "请输入序号" "1")" in
-    2) scope=all ;;
-    *) scope=domains ;;
-  esac
+    info "选择套 WARP 的范围:"
+    info "  1) 只套解锁域名 (Google/ChatGPT/Netflix 等,推荐)"
+    info "  2) 全部流量都套 WARP"
+    case "$(ask "请输入序号" "1")" in
+      2) scope=all ;;
+      *) scope=domains ;;
+    esac
+  fi
 
   refresh_router_if_installed
   check_channel_before_patch "$channel" || { yellow "已跳过 $label 接入,配置未改动。"; return 1; }
-  patch_config "$core" "$cfg" "$channel" "$scope" && restart_core_service "$core"
+  if [ "${2:-}" = "quick" ]; then
+    patch_config "$core" "$cfg" "$channel" "$scope" && restart_core_service "$core" auto
+  else
+    patch_config "$core" "$cfg" "$channel" "$scope" && restart_core_service "$core"
+  fi
 }
 
 unpatch_config() { # $1=singbox|xray $2=配置文件路径:删掉 warp-masque 出站和规则,恢复直连
@@ -816,7 +826,7 @@ install_all() {
   if confirm "现在把 sing-box 节点配置接上 WARP 通道吗?"; then patch_flow singbox; fi
   if confirm "现在把 Xray 节点配置接上 WARP 通道吗?"; then patch_flow xray; fi
   echo
-  green "完成。以后随时可重跑本脚本选 3 测出口、选 2 改接入配置。"
+  green "完成。以后随时可重跑本脚本选 3 测出口、选 2a 改接入配置、选 2b 快捷接入。"
 }
 
 uninstall_all() {
@@ -855,7 +865,8 @@ main_menu() {
   echo "  IPv6WARP+IPv4本地通道: 127.0.0.1:$FAMILY_PORT"
   echo "==============================================="
   echo "  1) 一键安装 WARP(MASQUE) + 四通道,并接入节点配置"
-  echo "  2) 只改节点配置接入 (sing-box / Xray)"
+  echo "  2a) 只改节点配置接入 (sing-box / Xray,逐项选择通道和范围)"
+  echo "  2b) 快捷接入 (sing-box + Xray 直接套双栈 WARP,全部流量,自动重启)"
   echo "  3) 测试四个通道的出口 IP 和 Google 是否送中"
   echo "  4) 卸载 (自动先解除节点 WARP 接入,再停通道)"
   echo "  5) 出口送中时重新申请 WARP 账户 (换出口 IP)"
@@ -863,10 +874,15 @@ main_menu() {
   echo "  0) 退出"
   case "$(ask "请输入序号" "1")" in
     1) install_all ;;
-    2)
+    2|2a|2A)
       require_root_debian
       confirm "接入 sing-box 配置吗?" && patch_flow singbox
       confirm "接入 Xray 配置吗?" && patch_flow xray
+      ;;
+    2b|2B)
+      require_root_debian
+      patch_flow singbox quick
+      patch_flow xray quick
       ;;
     3) test_egress ;;
     4) uninstall_all ;;
