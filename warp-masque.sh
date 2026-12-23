@@ -26,6 +26,8 @@ ROUTER_BIN_DIR=/usr/local/lib/warp-masque
 ROUTER_CONFIG="$STATE_DIR/router.json"
 ROUTER_SERVICE=warp-masque-router
 UNLOCK_DOMAINS="google.com googleapis.com gstatic.com youtube.com googlevideo.com ytimg.com chatgpt.com openai.com oaistatic.com oaiusercontent.com netflix.com nflxvideo.net nflximg.net disneyplus.com"
+SCRIPT_URL="https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh"
+SHORTCUT_PATH="${WARP_SHORTCUT_PATH:-/usr/local/bin/wm}"
 
 red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -54,6 +56,37 @@ confirm_no() { # confirm_no "提示" -> 默认否,0=yes
   local ans
   ans="$(ask "$1 (y/n)" "n")"
   case "$ans" in y|Y|yes|YES) return 0;; *) return 1;; esac
+}
+
+install_shortcut() { # 安装快捷命令 wm:以后 SSH 里输 wm 就打开本脚本菜单(每次拉最新版)
+  [ "$(id -u)" = "0" ] || return 0
+  local existing=""
+  existing="$(command -v wm 2>/dev/null || true)"
+  if [ -n "$existing" ] && [ "$existing" != "$SHORTCUT_PATH" ]; then
+    yellow "快捷命令 wm 已被占用 ($existing),不覆盖;继续用一键命令运行本脚本。"
+    return 0
+  fi
+  if [ -f "$SHORTCUT_PATH" ] && ! grep -q "warp-masque shortcut" "$SHORTCUT_PATH" 2>/dev/null; then
+    yellow "$SHORTCUT_PATH 已存在且不是本脚本的启动器,不覆盖。"
+    return 0
+  fi
+  local is_new=1
+  [ -f "$SHORTCUT_PATH" ] && is_new=0
+  cat > "$SHORTCUT_PATH" <<EOF
+#!/usr/bin/env bash
+# warp-masque shortcut: 打开 warp-masque 脚本菜单(每次从 GitHub 拉最新版)
+exec bash <(curl -fsSL $SCRIPT_URL) "\$@"
+EOF
+  chmod +x "$SHORTCUT_PATH"
+  [ "$is_new" = "1" ] && green "快捷命令已安装:以后在 SSH 里直接输入 wm 回车,就能打开本脚本菜单。"
+  return 0
+}
+
+remove_shortcut() { # 卸载时删掉本脚本的快捷命令(只删自己装的)
+  if [ -f "$SHORTCUT_PATH" ] && grep -q "warp-masque shortcut" "$SHORTCUT_PATH" 2>/dev/null; then
+    rm -f "$SHORTCUT_PATH"
+    green "快捷命令 wm 已删除。"
+  fi
 }
 
 require_root_debian() {
@@ -850,6 +883,7 @@ uninstall_all() {
   rm -f "/etc/systemd/system/$ROUTER_SERVICE.service"
   systemctl daemon-reload
   warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+  remove_shortcut
   green "已停掉通道分发服务并断开 WARP,节点已恢复 VPS 原出口。"
   if confirm "同时卸载官方 cloudflare-warp 客户端吗?"; then
     apt-get remove -y cloudflare-warp || true
@@ -857,6 +891,7 @@ uninstall_all() {
 }
 
 main_menu() {
+  install_shortcut
   echo "==============================================="
   echo "  纯IPv4 VPS + MASQUE WARP 出口脚本"
   echo "  只IPv4通道: 127.0.0.1:$V4_PORT"
