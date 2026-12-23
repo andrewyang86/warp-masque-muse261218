@@ -179,7 +179,7 @@ reregister_warp() {
   confirm_no "确定要删除当前注册并重新申请 WARP 吗?" || { info "已取消,当前出口保持不变"; return 0; }
   warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
   # 上次重新申请若在注册新账户时失败,当前可能已无注册;此时跳过删除直接注册,
-  # 否则 delete 报错会让重跑选项 5 永远到不了注册那一步
+  # 否则 delete 报错会让重跑选项 6 永远到不了注册那一步
   if warp-cli --accept-tos registration show >/dev/null 2>&1; then
     info "正在删除当前 WARP 注册..."
     warp-cli --accept-tos registration delete || die "删除当前注册失败,请稍等几分钟再试"
@@ -188,7 +188,7 @@ reregister_warp() {
   fi
   info "正在重新申请 WARP 账户..."
   warp-cli --accept-tos registration new \
-    || die "重新注册失败(可能被限速),等几分钟后重跑本脚本选 5 再试;在此之前 WARP 未连接"
+    || die "重新注册失败(可能被限速),等几分钟后重跑本脚本选 6 再试;在此之前 WARP 未连接"
   configure_and_connect_warp
   test_egress
   green "重新申请完成。节点配置不用改,通道端口不变;如果新出口还是送中,不要连续反复申请,先等一段时间。"
@@ -651,7 +651,7 @@ check_channel_before_patch() { # $1=channel;接入前先测通道,坏通道不�
   done
   if [ -z "$ip" ]; then
     red "通道 127.0.0.1:$port 测试失败:拿不到出口 IP,先不接入,节点配置保持原样。"
-    yellow "可先选菜单 3 测四个通道,或选菜单 6 解除接入恢复直连;确认是测试站点问题时才继续。"
+    yellow "可先选菜单 4 测四个通道,或选菜单 7 解除接入恢复直连;确认是测试站点问题时才继续。"
     confirm_no "仍要把节点接入这个通道吗?"
     return $?
   fi
@@ -826,7 +826,7 @@ install_all() {
   if confirm "现在把 sing-box 节点配置接上 WARP 通道吗?"; then patch_flow singbox; fi
   if confirm "现在把 Xray 节点配置接上 WARP 通道吗?"; then patch_flow xray; fi
   echo
-  green "完成。以后随时可重跑本脚本选 3 测出口、选 2a 改接入配置、选 2b 快捷接入。"
+  green "完成。以后随时可重跑本脚本选 4 测出口、选 2 改接入配置、选 3 快捷接入。"
 }
 
 uninstall_all() {
@@ -865,29 +865,29 @@ main_menu() {
   echo "  IPv6WARP+IPv4本地通道: 127.0.0.1:$FAMILY_PORT"
   echo "==============================================="
   echo "  1) 一键安装 WARP(MASQUE) + 四通道,并接入节点配置"
-  echo "  2a) 只改节点配置接入 (sing-box / Xray,逐项选择通道和范围)"
-  echo "  2b) 快捷接入 (sing-box + Xray 直接套双栈 WARP,全部流量,自动重启)"
-  echo "  3) 测试四个通道的出口 IP 和 Google 是否送中"
-  echo "  4) 卸载 (自动先解除节点 WARP 接入,再停通道)"
-  echo "  5) 出口送中时重新申请 WARP 账户 (换出口 IP)"
-  echo "  6) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
+  echo "  2) 只改节点配置接入 (sing-box / Xray,逐项选择通道和范围)"
+  echo "  3) 快捷接入 (sing-box + Xray 直接套双栈 WARP,全部流量,自动重启)"
+  echo "  4) 测试四个通道的出口 IP 和 Google 是否送中"
+  echo "  5) 卸载 (自动先解除节点 WARP 接入,再停通道)"
+  echo "  6) 出口送中时重新申请 WARP 账户 (换出口 IP)"
+  echo "  7) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
   echo "  0) 退出"
   case "$(ask "请输入序号" "1")" in
     1) install_all ;;
-    2|2a|2A)
+    2)
       require_root_debian
       confirm "接入 sing-box 配置吗?" && patch_flow singbox
       confirm "接入 Xray 配置吗?" && patch_flow xray
       ;;
-    2b|2B)
+    3)
       require_root_debian
       patch_flow singbox quick
       patch_flow xray quick
       ;;
-    3) test_egress ;;
-    4) uninstall_all ;;
-    5) reregister_warp ;;
-    6)
+    4) test_egress ;;
+    5) uninstall_all ;;
+    6) reregister_warp ;;
+    7)
       require_root_debian
       confirm "解除 sing-box 的 WARP 接入吗?" && unpatch_flow singbox
       confirm "解除 Xray 的 WARP 接入吗?" && unpatch_flow xray
