@@ -14,6 +14,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/andrewyang86/warp-masque-mus
 
 > 注意：不要用 `curl ... | bash` 的管道写法，脚本有交互菜单，管道会占用键盘输入。
 
+第一次运行后，脚本会自动安装快捷命令 `wm`（若该名字已被其他命令占用则不覆盖）。以后在 SSH 里直接输入 `wm` 回车，就能打开脚本菜单，每次自动拉取最新版。卸载（菜单 5）时会一并删除 `wm`。
+
 ## 功能
 
 - 安装官方 Cloudflare WARP 客户端，切换到 MASQUE 协议 + 本地代理模式（`127.0.0.1:40000`），不接管整机路由，不影响 SSH 和节点入站
