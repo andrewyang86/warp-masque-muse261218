@@ -181,7 +181,8 @@ install_warp() {
 }
 
 configure_and_connect_warp() {
-  # 先断开再改设置,确保 mode proxy 在 connect 之前生效,不接管整机路由
+  # 先断开再改设置,确保 mode proxy 在 connect 之前生效,不接管整机路由;
+  # 重跑选项 1 会重连并可能更换出口 IP,这是预期行为
   warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
   warp-cli --accept-tos tunnel protocol set MASQUE || die "切换 MASQUE 协议失败"
   warp-cli --accept-tos mode proxy || die "切换本地代理模式失败"
@@ -848,6 +849,8 @@ unpatch_flow() { # $1=singbox|xray
 }
 
 install_all() {
+  confirm_no "开始安装 WARP(MASQUE) + 四通道吗? (已装好时重跑可能重连并更换出口 IP)" \
+    || { info "已取消安装,回到菜单"; return 0; }
   require_root_debian
   check_ports
   install_warp
