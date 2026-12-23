@@ -34,7 +34,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/andrewyang86/warp-masque-mus
 
 运行脚本后按序号选择：
 
-1. 一键安装 WARP（MASQUE）+ 三通道，并接入节点配置
+1. 一键安装 WARP（MASQUE）+ 四通道（只安装，不接入节点；接入选 2 或 3）
 2. 只改节点配置接入（sing-box / Xray，逐项选择通道和范围）
 3. 快捷接入（sing-box + Xray 直接套双栈 WARP，全部流量，自动重启）
 4. 测试四个通道的出口 IP 和 Google 是否送中
