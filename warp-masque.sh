@@ -25,6 +25,8 @@ STATE_DIR=/etc/warp-masque
 ROUTER_BIN_DIR=/usr/local/lib/warp-masque
 ROUTER_CONFIG="$STATE_DIR/router.json"
 IP_HISTORY_FILE="${WARP_IP_HISTORY_FILE:-$STATE_DIR/ip-history.log}"
+IP_MONITOR_SCRIPT="$ROUTER_BIN_DIR/ip-monitor.sh"
+IP_MONITOR_SERVICE=warp-masque-ip-monitor
 ROUTER_SERVICE=warp-masque-router
 UNLOCK_DOMAINS="google.com googleapis.com gstatic.com youtube.com googlevideo.com ytimg.com chatgpt.com openai.com oaistatic.com oaiusercontent.com netflix.com nflxvideo.net nflximg.net disneyplus.com"
 SCRIPT_URL="https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh"
@@ -380,6 +382,68 @@ mark_current_ipv6() {
   esac
   record_ip_history "手动标记IPv6" "$v6" "$mark"
   green "已记录: $v6 -> $mark"
+}
+
+install_ip_monitor() { # 后台每分钟检查 IPv6 出口,发现自动跳 IP 就记录(未标记)
+  [ "$(id -u)" = "0" ] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  [ -f "/etc/systemd/system/$ROUTER_SERVICE.service" ] || return 0
+  mkdir -p "$ROUTER_BIN_DIR" "$STATE_DIR" 2>/dev/null || return 0
+  cat > "$IP_MONITOR_SCRIPT" <<'EOS'
+#!/usr/bin/env bash
+# warp-masque IPv6 自动跳 IP 监测:每分钟由 systemd timer 调用一次
+set -uo pipefail
+STATE_DIR=/etc/warp-masque
+HISTORY_FILE="$STATE_DIR/ip-history.log"
+LAST_FILE="$STATE_DIR/last-ipv6.txt"
+mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
+v6="$(curl -s --max-time 10 --socks5-hostname 127.0.0.1:40002 https://api6.ipify.org 2>/dev/null || true)"
+[ -n "$v6" ] || exit 0
+last=""
+[ -f "$LAST_FILE" ] && last="$(cat "$LAST_FILE" 2>/dev/null || true)"
+if [ -z "$last" ]; then
+  printf '%s\n' "$v6" > "$LAST_FILE"
+  exit 0
+fi
+if [ "$v6" != "$last" ]; then
+  printf '%s\t%s\t%s\t%s\n' "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S 北京时间(UTC+8)')" \
+    "自动检测IP变化(原:$last)" "$v6" "未标记" >> "$HISTORY_FILE" 2>/dev/null || true
+  printf '%s\n' "$v6" > "$LAST_FILE"
+fi
+EOS
+  chmod +x "$IP_MONITOR_SCRIPT"
+  cat > "/etc/systemd/system/$IP_MONITOR_SERVICE.service" <<EOF
+[Unit]
+Description=warp-masque IPv6 egress change monitor
+After=network-online.target $ROUTER_SERVICE.service
+
+[Service]
+Type=oneshot
+ExecStart=$IP_MONITOR_SCRIPT
+EOF
+  cat > "/etc/systemd/system/$IP_MONITOR_SERVICE.timer" <<EOF
+[Unit]
+Description=Run warp-masque IPv6 monitor every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Unit=$IP_MONITOR_SERVICE.service
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable --now "$IP_MONITOR_SERVICE.timer" >/dev/null 2>&1 || true
+}
+
+remove_ip_monitor() { # 卸载时停掉自动跳 IP 监测;历史记录保留
+  systemctl disable --now "$IP_MONITOR_SERVICE.timer" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$IP_MONITOR_SERVICE.service" \
+        "/etc/systemd/system/$IP_MONITOR_SERVICE.timer" \
+        "$IP_MONITOR_SCRIPT" "$STATE_DIR/last-ipv6.txt"
+  systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
 test_egress() {
@@ -922,6 +986,7 @@ uninstall_all() {
       fi
     fi
   done
+  remove_ip_monitor
   systemctl disable --now "$ROUTER_SERVICE" >/dev/null 2>&1 || true
   rm -f "/etc/systemd/system/$ROUTER_SERVICE.service"
   systemctl daemon-reload
@@ -935,6 +1000,7 @@ uninstall_all() {
 
 main_menu() {
   install_shortcut
+  install_ip_monitor
   while true; do
   echo "==============================================="
   echo "  纯IPv4 VPS + MASQUE WARP 出口脚本"
@@ -950,7 +1016,7 @@ main_menu() {
   echo "  5) 卸载 (自动先解除节点 WARP 接入,再停通道)"
   echo "  6) 出口送中时重新申请 WARP 账户 (换出口 IP)"
   echo "  7) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
-  echo "  8) 查看 IPv6 记录 (选项1/4/6自动记录未标记 + 我的手动标记,最近 50 条)"
+  echo "  8) 查看 IPv6 记录 (选项1/4/6/自动跳IP未标记 + 我的手动标记,最近 50 条)"
   echo "  9) 标记目前的 IPv6 (询问 y=不送中 / n=送中,并记录)"
   echo "  0) 退出"
   case "$(ask "请输入序号" "1")" in
