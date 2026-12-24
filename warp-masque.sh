@@ -446,6 +446,67 @@ remove_ip_monitor() { # 卸载时停掉自动跳 IP 监测;历史记录保留
   systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
+youtube_test() { # youtube_test <port> <label>;安卓客户端未登录播放+视频流检测
+  local port="$1" label="$2" page parsed status reason stream_url stream_result stream_code stream_size
+  page="$(curl -s --compressed --max-time 15 \
+    -H 'Content-Type: application/json' \
+    -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' \
+    -H 'X-YouTube-Client-Name: 3' \
+    -H 'X-YouTube-Client-Version: 20.10.38' \
+    --data '{"context":{"client":{"clientName":"ANDROID","clientVersion":"20.10.38","androidSdkVersion":34,"hl":"en","gl":"US"}},"videoId":"aqz-KE-bpKQ"}' \
+    -x "socks5h://127.0.0.1:$port" \
+    'https://www.youtube.com/youtubei/v1/player?prettyPrint=false' 2>/dev/null || true)"
+  if [ -z "$page" ]; then
+    yellow "[$label] YouTube安卓端: 无响应,不能判断是否被标记"
+    return 0
+  fi
+  parsed="$(printf '%s' "$page" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print(""); print(""); print(""); raise SystemExit
+p = d.get("playabilityStatus") or {}
+formats = (d.get("streamingData") or {}).get("adaptiveFormats") or []
+url = next((f.get("url", "") for f in formats if f.get("url")), "")
+print(p.get("status", ""))
+print((p.get("reason", "") or "").replace(chr(10), " "))
+print(url)
+' 2>/dev/null || true)"
+  status="$(printf '%s
+' "$parsed" | sed -n '1p')"
+  reason="$(printf '%s
+' "$parsed" | sed -n '2p')"
+  stream_url="$(printf '%s
+' "$parsed" | sed -n '3p')"
+  if printf '%s' "$reason" | grep -qi 'not a bot'; then
+    yellow "[$label] YouTube安卓端: 被要求登录确认不是机器人,此出口被标记"
+    return 0
+  fi
+  if [ "$status" != "OK" ]; then
+    if [ -n "$status" ]; then
+      yellow "[$label] YouTube安卓端: 播放状态 $status,不能确认可正常播放"
+    else
+      yellow "[$label] YouTube安卓端: 未拿到播放状态,不能判断是否被标记"
+    fi
+    return 0
+  fi
+  if [ -z "$stream_url" ]; then
+    yellow "[$label] YouTube安卓端: 播放状态 OK,但未拿到视频流地址,不能确认可播放"
+    return 0
+  fi
+  stream_result="$(curl -sL -o /dev/null -w '%{http_code} %{size_download}' --max-time 15 \
+    -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' \
+    -r '0-65535' -x "socks5h://127.0.0.1:$port" "$stream_url" 2>/dev/null || true)"
+  stream_code="${stream_result%% *}"
+  stream_size="${stream_result##* }"
+  if { [ "$stream_code" = "200" ] || [ "$stream_code" = "206" ]; } && [ "${stream_size:-0}" -gt 0 ] 2>/dev/null; then
+    green "[$label] YouTube安卓端: 可正常播放 (未登录,已取到 ${stream_size} 字节视频流)"
+  else
+    yellow "[$label] YouTube安卓端: 播放状态 OK,但视频流获取失败 (HTTP ${stream_code:-无响应})"
+  fi
+}
+
 test_egress() {
   local name port ip google
   for pair in "只IPv4通道:$V4_PORT" "双栈通道:$DUAL_PORT" "只IPv6通道:$V6_PORT" "IPv6WARP+IPv4本地通道:$FAMILY_PORT"; do
@@ -465,6 +526,7 @@ test_egress() {
   local v6
   v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
   info "[双栈通道] IPv6出口: ${v6:-获取失败}"
+  youtube_test "$DUAL_PORT" "双栈通道"
 }
 
 # ---------- 配置自动接入 ----------
