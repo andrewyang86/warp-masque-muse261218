@@ -426,7 +426,7 @@ if [ "$v6" != "$last" ]; then
   if [ "$remark" = "检测通过" ]; then
     printf 'pass\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
   elif [ "$prev" = "pass" ] || [ -z "$prev" ]; then
-    # 从检测通过变成检测风险:启动自动刷 IP(最多 30 次选项1,含两次换账户)
+    # 从检测通过变成检测风险:启动自动刷 IP(最多 90 次选项1,含两次换账户)
     tmp_script="$(mktemp /tmp/warp-masque-reroll.XXXXXX.sh)"
     if curl -fsSL --max-time 30 https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh -o "$tmp_script"; then
       WARP_AUTO_REROLL=1 bash "$tmp_script" || true
@@ -446,7 +446,7 @@ After=network-online.target $ROUTER_SERVICE.service
 [Service]
 Type=oneshot
 ExecStart=$IP_MONITOR_SCRIPT
-TimeoutStartSec=1800
+TimeoutStartSec=7200
 EOF
   cat > "/etc/systemd/system/$IP_MONITOR_SERVICE.timer" <<EOF
 [Unit]
@@ -1070,7 +1070,7 @@ auto_reroll() { # 检测风险后自动刷:每账户选项1最多10次,共3个�
   flock 9 2>/dev/null || true
   AUTO_REROLLING=1
   local round attempt total=0
-  yellow "检测风险,开始自动刷 IP:每账户重连最多 10 次,共 3 个账户最多 30 次,检测通过即停。"
+  yellow "检测风险,开始自动刷 IP:每账户重连最多 30 次,共 3 个账户最多 90 次,检测通过即停。"
   for round in 1 2 3; do
     if [ "$round" -gt 1 ]; then
       info "自动刷 IP:第 $round 个账户,重新注册..."
@@ -1084,9 +1084,9 @@ auto_reroll() { # 检测风险后自动刷:每账户选项1最多10次,共3个�
         yellow "自动刷 IP:重新注册失败(可能被限速),继续尝试重连。"
       fi
     fi
-    for attempt in $(seq 1 10); do
+    for attempt in $(seq 1 30); do
       total=$((total+1))
-      info "自动刷 IP:第 $total/30 次重连(账户 $round,第 $attempt/10 次)..."
+      info "自动刷 IP:第 $total/90 次重连(账户 $round,第 $attempt/30 次)..."
       auto_reroll_reconnect || yellow "本次重连失败,继续下一次。"
       sleep 3
       test_egress; record_current_ipv6_unmarked "自动刷IP第${total}次"
@@ -1097,7 +1097,7 @@ auto_reroll() { # 检测风险后自动刷:每账户选项1最多10次,共3个�
     done
   done
   printf 'risk-exhausted\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
-  yellow "自动刷 IP 30 次仍未检测通过,放弃,保留现有 IP。下次从检测通过变检测风险时再自动刷。"
+  yellow "自动刷 IP 90 次仍未检测通过,放弃,保留现有 IP。下次从检测通过变检测风险时再自动刷。"
   AUTO_REROLLING=0; reroll_finish
   return 0
 }
