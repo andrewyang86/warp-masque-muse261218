@@ -384,6 +384,7 @@ STATE_DIR=/etc/warp-masque
 HISTORY_FILE="$STATE_DIR/ip-history.log"
 LAST_FILE="$STATE_DIR/last-ipv6.txt"
 mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
+[ -f "$STATE_DIR/paused" ] && exit 0
 
 check_all() { # 跳 IP 后静默全测:Google/YouTube,全过才通过
   local port="$1" result code page parsed status reason stream_url stream_result stream_code stream_size
@@ -1100,6 +1101,17 @@ auto_reroll() { # 检测风险后自动刷:每账户选项1最多10次,共3个�
   AUTO_REROLLING=0; reroll_finish
   return 0
 }
+toggle_pause() { # 菜单9:暂停/恢复本脚本后台监测+自动刷IP(通道本身不停)
+  require_root_debian || return 0
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  if [ -f "$STATE_DIR/paused" ]; then
+    rm -f "$STATE_DIR/paused"
+    green "已恢复:后台监测和自动刷 IP 重新工作。"
+  else
+    : > "$STATE_DIR/paused"
+    yellow "已暂停休息:后台不再监测跳 IP、不再自动刷 IP、不抢节点。通道本身保持运行,手动选 1/4/6 仍可测,选菜单 9 恢复。"
+  fi
+}
 reroll_finish() { # 刷 IP 结束(成功或放弃)后直接执行选项3:双核心全部流量接入本通道并重启
   info "自动刷 IP 结束,执行选项 3 快捷接入(sing-box + Xray 全部流量)..."
   patch_flow singbox quick </dev/null || true
@@ -1175,6 +1187,7 @@ main_menu() {
   echo "  6) 出口送中时重新申请 WARP 账户 (换出口 IP)"
   echo "  7) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
   echo "  8) 查看 IPv6 记录 (选项1/4/6/自动跳IP,带检测通过/风险备注,最近 50 条)"
+  if [ -f "$STATE_DIR/paused" ]; then echo "  9) 恢复后台监测+自动刷 IP (当前:已暂停休息)"; else echo "  9) 暂停后台监测+自动刷 IP (当前:工作中)"; fi
   echo "  0) 退出"
   case "$(ask "请输入序号" "1")" in
     1) install_all ;;
@@ -1197,6 +1210,7 @@ main_menu() {
       confirm "解除 Xray 的 WARP 接入吗?" && unpatch_flow xray
       ;;
     8) show_ip_history ;;
+    9) toggle_pause ;;
     0) info "已退出"; break ;;
     *) yellow "无效序号,请重新选择" ;;
   esac
