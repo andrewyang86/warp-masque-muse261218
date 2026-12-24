@@ -521,14 +521,16 @@ if core == "singbox":
     while idx < len(rules) and rules[idx].get("action") in ("sniff", "hijack-dns", "resolve"):
         idx += 1
     if scope == "all":
-        # agsbx 等脚本会在规则里放一条 ip_cidr 全量直连(::/0 + 0.0.0.0/0 -> direct),
-        # 它排在 final 前面会把所有流量截走,final 指向 WARP 也永远轮不到,必须删掉
-        def is_catchall_direct(r):
-            cidrs = set(r.get("ip_cidr") or [])
-            return (r.get("outbound") == "direct"
-                    and cidrs & {"::/0", "0.0.0.0/0"}
-                    and set(r.keys()) <= {"ip_cidr", "outbound", "action"})
-        rules[:] = [r for r in rules if not is_catchall_direct(r)]
+        # final 只是兜底:排在前面的 direct / agsbx 自带 warp-out 等旧规则会先截流,
+        # 让流量绕过所选通道(直连露 VPS 原 IP,或走共享 warp-out),必须清掉。
+        # 只保留前置动作、私网直连和无 outbound 的动作规则。
+        def keep_rule(r):
+            if r.get("action") in ("sniff", "hijack-dns", "resolve", "reject"):
+                return True
+            if r.get("ip_is_private") is True and r.get("outbound") == "direct":
+                return True
+            return "outbound" not in r
+        rules[:] = [r for r in rules if keep_rule(r)]
         if not any(r.get("ip_is_private") is True and r.get("outbound") == "direct" for r in rules):
             rules.insert(idx, {"ip_is_private": True, "outbound": "direct"})
             idx += 1
