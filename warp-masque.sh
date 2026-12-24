@@ -229,6 +229,7 @@ reregister_warp() {
   configure_and_connect_warp
   test_egress
   record_current_ipv6_unmarked "选项6重新申请账号"
+  maybe_auto_reroll
   green "重新申请完成。节点配置不用改,通道端口不变;如果新出口还是送中,不要连续反复申请,先等一段时间。"
 }
 
@@ -364,6 +365,8 @@ record_current_ipv6_unmarked() { # $1 = 来源(选项1安装/重连、选项4测
   v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
   local remark="检测通过"; [ "${TEST_FAIL:-1}" = "0" ] || remark="检测风险"
   record_ip_history "$1" "$v6" "$remark"
+  if [ "$remark" = "检测通过" ]; then printf 'pass\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
+  elif [ "${AUTO_REROLLING:-0}" != "1" ]; then printf 'risk\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true; fi
   info "已记录本次 IPv6 出口($remark): ${v6:-获取失败}。"
 }
 
@@ -418,6 +421,19 @@ if [ "$v6" != "$last" ]; then
   printf '%s\t%s\tfrom %s\t%s\t%s\n' "$v6" "自动检测IP变化" "$last" "$remark" \
     "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S 北京时间(UTC+8)')" >> "$HISTORY_FILE" 2>/dev/null || true
   printf '%s\n' "$v6" > "$LAST_FILE"
+  prev=""; [ -f "$STATE_DIR/last-result.txt" ] && prev="$(cat "$STATE_DIR/last-result.txt" 2>/dev/null || true)"
+  if [ "$remark" = "检测通过" ]; then
+    printf 'pass\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
+  elif [ "$prev" = "pass" ] || [ -z "$prev" ]; then
+    # 从检测通过变成检测风险:启动自动刷 IP(最多 30 次选项1,含两次换账户)
+    tmp_script="$(mktemp /tmp/warp-masque-reroll.XXXXXX.sh)"
+    if curl -fsSL --max-time 30 https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh -o "$tmp_script"; then
+      WARP_AUTO_REROLL=1 bash "$tmp_script" || true
+    fi
+    rm -f "$tmp_script"
+  else
+    printf 'risk\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
+  fi
 fi
 EOS
   chmod +x "$IP_MONITOR_SCRIPT"
@@ -429,6 +445,7 @@ After=network-online.target $ROUTER_SERVICE.service
 [Service]
 Type=oneshot
 ExecStart=$IP_MONITOR_SCRIPT
+TimeoutStartSec=1800
 EOF
   cat > "/etc/systemd/system/$IP_MONITOR_SERVICE.timer" <<EOF
 [Unit]
@@ -1031,6 +1048,64 @@ unpatch_flow() { # $1=singbox|xray
   unpatch_config "$core" "$cfg" && restart_core_service "$core"
 }
 
+auto_reroll_reconnect() { # 选项1等效:同账户重连换 IP
+  ( configure_and_connect_warp ) >/dev/null 2>&1
+}
+auto_reroll_reregister() { # 选项6等效:删注册换新账户(无确认)
+  (
+    warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+    if warp-cli --accept-tos registration show >/dev/null 2>&1; then
+      warp-cli --accept-tos registration delete >/dev/null 2>&1 || exit 1
+    fi
+    warp-cli --accept-tos registration new >/dev/null 2>&1 || exit 1
+    configure_and_connect_warp
+  ) >/dev/null 2>&1
+}
+auto_reroll() { # 检测风险后自动刷:每账户选项1最多10次,共3个账户30次;通过即停
+  [ "${AUTO_REROLLING:-0}" = "1" ] && return 0
+  require_root_debian
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  exec 9>"$STATE_DIR/reroll.lock" 2>/dev/null || return 0
+  flock 9 2>/dev/null || true
+  AUTO_REROLLING=1
+  local round attempt total=0
+  yellow "检测风险,开始自动刷 IP:每账户重连最多 10 次,共 3 个账户最多 30 次,检测通过即停。"
+  for round in 1 2 3; do
+    if [ "$round" -gt 1 ]; then
+      info "自动刷 IP:第 $round 个账户,重新注册..."
+      if auto_reroll_reregister; then
+        test_egress; record_current_ipv6_unmarked "自动刷IP换账户"
+        if [ "${TEST_FAIL:-1}" = "0" ]; then
+          green "自动刷 IP 成功,新出口检测通过,停止刷 IP。"
+          AUTO_REROLLING=0; return 0
+        fi
+      else
+        yellow "自动刷 IP:重新注册失败(可能被限速),继续尝试重连。"
+      fi
+    fi
+    for attempt in $(seq 1 10); do
+      total=$((total+1))
+      info "自动刷 IP:第 $total/30 次重连(账户 $round,第 $attempt/10 次)..."
+      auto_reroll_reconnect || yellow "本次重连失败,继续下一次。"
+      sleep 3
+      test_egress; record_current_ipv6_unmarked "自动刷IP第${total}次"
+      if [ "${TEST_FAIL:-1}" = "0" ]; then
+        green "自动刷 IP 成功,新出口检测通过,停止刷 IP。"
+        AUTO_REROLLING=0; return 0
+      fi
+    done
+  done
+  printf 'risk-exhausted\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
+  yellow "自动刷 IP 30 次仍未检测通过,放弃,保留现有 IP。下次从检测通过变检测风险时再自动刷。"
+  AUTO_REROLLING=0
+  return 0
+}
+maybe_auto_reroll() { # 手动菜单1/4/6测出风险也自动刷
+  [ "${TEST_FAIL:-1}" = "0" ] && return 0
+  [ "${AUTO_REROLLING:-0}" = "1" ] && return 0
+  auto_reroll
+}
+
 install_all() {
   confirm_no "开始安装 WARP(MASQUE) + 四通道吗? (已装好时重跑可能重连并更换出口 IP)" \
     || { info "已取消安装,回到菜单"; return 0; }
@@ -1042,6 +1117,7 @@ install_all() {
   install_router_service
   test_egress
   record_current_ipv6_unmarked "选项1安装/重连"
+  maybe_auto_reroll
   echo
   green "安装完毕。节点尚未接入 WARP,已回到菜单:选 2 逐项接入,或选 3 快捷接入;选 0 退出。"
 }
@@ -1107,7 +1183,7 @@ main_menu() {
       patch_flow singbox quick
       patch_flow xray quick
       ;;
-    4) test_egress; record_current_ipv6_unmarked "选项4测试" ;;
+    4) test_egress; record_current_ipv6_unmarked "选项4测试"; maybe_auto_reroll ;;
     5) uninstall_all ;;
     6) reregister_warp ;;
     7)
@@ -1124,5 +1200,9 @@ main_menu() {
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-  main_menu
+  if [ "${WARP_AUTO_REROLL:-0}" = "1" ]; then
+    auto_reroll
+  else
+    main_menu
+  fi
 fi
