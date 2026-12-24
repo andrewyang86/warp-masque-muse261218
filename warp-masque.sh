@@ -608,6 +608,7 @@ test_egress() {
   v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
   info "[双栈通道] IPv6出口: ${v6:-获取失败}"
   youtube_test "$DUAL_PORT" "双栈通道"
+  ipv4_risk_test "$DUAL_PORT" "双栈通道"
 }
 
 # ---------- 配置自动接入 ----------
