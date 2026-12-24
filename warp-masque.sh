@@ -448,122 +448,52 @@ remove_ip_monitor() { # 卸载时停掉自动跳 IP 监测;历史记录保留
 
 youtube_test() { # youtube_test <port> <label>;安卓客户端未登录播放+视频流检测
   local port="$1" label="$2" page parsed status reason stream_url stream_result stream_code stream_size
-  page="$(curl -s --compressed --max-time 15 \
-    -H 'Content-Type: application/json' \
-    -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' \
-    -H 'X-YouTube-Client-Name: 3' \
-    -H 'X-YouTube-Client-Version: 20.10.38' \
-    --data '{"context":{"client":{"clientName":"ANDROID","clientVersion":"20.10.38","androidSdkVersion":34,"hl":"en","gl":"US"}},"videoId":"aqz-KE-bpKQ"}' \
-    -x "socks5h://127.0.0.1:$port" \
-    'https://www.youtube.com/youtubei/v1/player?prettyPrint=false' 2>/dev/null || true)"
-  if [ -z "$page" ]; then
-    yellow "[$label] YouTube安卓端: 无响应,不能判断是否被标记"
-    return 0
-  fi
-  parsed="$(printf '%s' "$page" | python3 -c '
-import json, sys
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    print(""); print(""); print(""); raise SystemExit
-p = d.get("playabilityStatus") or {}
-formats = (d.get("streamingData") or {}).get("adaptiveFormats") or []
-url = next((f.get("url", "") for f in formats if f.get("url")), "")
-print(p.get("status", ""))
-print((p.get("reason", "") or "").replace(chr(10), " "))
-print(url)
-' 2>/dev/null || true)"
-  status="$(printf '%s
-' "$parsed" | sed -n '1p')"
-  reason="$(printf '%s
-' "$parsed" | sed -n '2p')"
-  stream_url="$(printf '%s
-' "$parsed" | sed -n '3p')"
-  if printf '%s' "$reason" | grep -qi 'not a bot'; then
-    yellow "[$label] YouTube安卓端: 被要求登录确认不是机器人,此出口被标记"
-    return 0
-  fi
-  if [ "$status" != "OK" ]; then
-    if [ -n "$status" ]; then
-      yellow "[$label] YouTube安卓端: 播放状态 $status,不能确认可正常播放"
-    else
-      yellow "[$label] YouTube安卓端: 未拿到播放状态,不能判断是否被标记"
-    fi
-    return 0
-  fi
-  if [ -z "$stream_url" ]; then
-    yellow "[$label] YouTube安卓端: 播放状态 OK,但未拿到视频流地址,不能确认可播放"
-    return 0
-  fi
-  stream_result="$(curl -sL -o /dev/null -w '%{http_code} %{size_download}' --max-time 15 \
-    -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' \
-    -r '0-65535' -x "socks5h://127.0.0.1:$port" "$stream_url" 2>/dev/null || true)"
-  stream_code="${stream_result%% *}"
-  stream_size="${stream_result##* }"
-  if { [ "$stream_code" = "200" ] || [ "$stream_code" = "206" ]; } && [ "${stream_size:-0}" -gt 0 ] 2>/dev/null; then
-    green "[$label] YouTube安卓端: 可正常播放 (未登录,已取到 ${stream_size} 字节视频流)"
-  else
-    yellow "[$label] YouTube安卓端: 播放状态 OK,但视频流获取失败 (HTTP ${stream_code:-无响应})"
-  fi
 }
 
-risk_test() { # risk_test <port> <label>;Amazon/eBay/LinkedIn 未登录验证码/机器人拦截探针
-  local port="$1" label="$2" page
-  page="$(curl -sL --compressed --max-time 15 \
+risk_test() { # risk_test <port> <label>;Amazon 未登录验证码/机器人拦截探针
+  local port="$1" label="$2" result code
+  result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' \
     -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' \
     -x "socks5h://127.0.0.1:$port" 'https://www.amazon.com/' 2>/dev/null || true)"
-  if [ -z "$page" ]; then
-    yellow "[$label] Amazon: 无响应,不能判断风险"
-  elif printf '%s' "$page" | grep -qiE 'validateCaptcha|Type the characters you see|Enter the characters you see'; then
+  code="$(printf '%s\n' "$result" | tail -n 1)"
+  if printf '%s' "$result" | grep -qiE 'validateCaptcha|Type the characters you see|Enter the characters you see'; then
     yellow "[$label] Amazon: 触发验证码"
-  else
+  elif [ "$code" = "200" ] && [ "${#result}" -gt 5000 ]; then
     green "[$label] Amazon: 未触发验证码"
-  fi
-
-  page="$(curl -sL --compressed --max-time 15 \
-    -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' \
-    -x "socks5h://127.0.0.1:$port" 'https://www.ebay.com/' 2>/dev/null || true)"
-  if [ -z "$page" ]; then
-    yellow "[$label] eBay: 无响应,不能判断风险"
-  elif printf '%s' "$page" | grep -qiE 'Pardon Our Interruption|verify yourself|automated access'; then
-    yellow "[$label] eBay: 触发机器人拦截"
+  elif [ "$code" = "202" ] || [ "$code" = "403" ] || [ "$code" = "429" ]; then
+    yellow "[$label] Amazon: 触发机器人拦截 (HTTP $code)"
   else
-    green "[$label] eBay: 未触发机器人拦截"
-  fi
-
-  page="$(curl -sL --compressed --max-time 15 \
-    -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' \
-    -x "socks5h://127.0.0.1:$port" 'https://www.linkedin.com/login' 2>/dev/null || true)"
-  if [ -z "$page" ]; then
-    yellow "[$label] LinkedIn: 无响应,不能判断风险"
-  elif printf '%s' "$page" | grep -qiE 'authwall|captcha|security verification|unusual activity'; then
-    yellow "[$label] LinkedIn: 触发安全验证"
-  else
-    green "[$label] LinkedIn: 未触发安全验证"
+    yellow "[$label] Amazon: 返回 HTTP ${code:-无响应},不能判断风险"
   fi
 }
 
 ipv4_risk_test() { # ipv4_risk_test <port> <label>;Reddit/PayPal/Barchart/X 的 WARP IPv4 风险探针
-  local port="$1" label="$2" page result code
-  page="$(curl -sL --compressed --max-time 15 \
+  local port="$1" label="$2" result code
+  result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' \
     -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' \
     -x "socks5h://127.0.0.1:$port" 'https://www.reddit.com/.json?limit=1' 2>/dev/null || true)"
-  if [ -z "$page" ]; then
-    yellow "[$label] Reddit(IPv4): 无响应,不能判断风险"
-  elif printf '%s' "$page" | grep -qiE 'blocked by network security|blocked due to a network policy|whoa there, pardner'; then
+  code="$(printf '%s\n' "$result" | tail -n 1)"
+  if printf '%s' "$result" | grep -qiE 'blocked by network security|blocked due to a network policy|whoa there, pardner'; then
     yellow "[$label] Reddit(IPv4): 触发网络安全拦截"
-  else
+  elif [ "$code" = "200" ]; then
     green "[$label] Reddit(IPv4): 未触发网络安全拦截"
+  elif [ "$code" = "403" ] || [ "$code" = "429" ]; then
+    yellow "[$label] Reddit(IPv4): 触发网络安全拦截 (HTTP $code)"
+  else
+    yellow "[$label] Reddit(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
   fi
 
   result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' \
     -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' \
     -x "socks5h://127.0.0.1:$port" 'https://www.paypal.com/signin' 2>/dev/null || true)"
   code="$(printf '%s\n' "$result" | tail -n 1)"
-  if printf '%s' "$result" | grep -qiE 'captcha|security challenge|verify your identity|unusual activity'; then
+  # 正常登录页脚本里也可能有 captcha 字样,只认明确的安全挑战文案和状态码
+  if printf '%s' "$result" | grep -qiE 'security challenge|verify your identity|unusual activity'; then
     yellow "[$label] PayPal(IPv4): 触发安全验证"
-  elif [ "$code" = "200" ]; then
+  elif [ "$code" = "200" ] && [ "${#result}" -gt 5000 ]; then
     green "[$label] PayPal(IPv4): 未触发安全验证"
+  elif [ "$code" = "202" ] || [ "$code" = "403" ] || [ "$code" = "429" ]; then
+    yellow "[$label] PayPal(IPv4): 触发安全验证 (HTTP $code)"
   else
     yellow "[$label] PayPal(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
   fi
@@ -588,6 +518,8 @@ ipv4_risk_test() { # ipv4_risk_test <port> <label>;Reddit/PayPal/Barchart/X 的 
     yellow "[$label] X(IPv4): 触发安全验证"
   elif [ "$code" = "200" ]; then
     green "[$label] X(IPv4): 未触发安全验证"
+  elif [ "$code" = "202" ] || [ "$code" = "403" ] || [ "$code" = "429" ]; then
+    yellow "[$label] X(IPv4): 触发安全验证 (HTTP $code)"
   else
     yellow "[$label] X(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
   fi
