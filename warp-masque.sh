@@ -228,7 +228,7 @@ reregister_warp() {
     || die "重新注册失败(可能被限速),等几分钟后重跑本脚本选 6 再试;在此之前 WARP 未连接"
   configure_and_connect_warp
   test_egress
-  record_current_ipv6_unmarked "选项6重新申请账号"
+  update_last_result
   maybe_auto_reroll
   green "重新申请完成。节点配置不用改,通道端口不变;如果新出口还是送中,不要连续反复申请,先等一段时间。"
 }
@@ -360,6 +360,11 @@ show_ip_history() {
   fi
 }
 
+update_last_result() { # 只更新通过/风险状态,不写选项8记录
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  if [ "${TEST_FAIL:-1}" = "0" ]; then echo pass > "$STATE_DIR/last-result.txt"
+  elif [ "${AUTO_REROLLING:-0}" != "1" ]; then echo risk > "$STATE_DIR/last-result.txt"; fi
+}
 record_current_ipv6_unmarked() { # $1 = 来源(选项1安装/重连、选项4测试 或 选项6重新申请账号);只记录地址,不做 y/n 标记
   local v6
   v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
@@ -1075,7 +1080,7 @@ auto_reroll() { # 检测风险后自动刷:每账户选项1最多10次,共3个�
     if [ "$round" -gt 1 ]; then
       info "自动刷 IP:第 $round 个账户,重新注册..."
       if auto_reroll_reregister; then
-        test_egress; record_current_ipv6_unmarked "自动刷IP换账户"
+        test_egress; update_last_result
         if [ "${TEST_FAIL:-1}" = "0" ]; then
           green "自动刷 IP 成功,新出口检测通过,停止刷 IP。"
           AUTO_REROLLING=0; reroll_finish; return 0
@@ -1089,7 +1094,7 @@ auto_reroll() { # 检测风险后自动刷:每账户选项1最多10次,共3个�
       info "自动刷 IP:第 $total/90 次重连(账户 $round,第 $attempt/30 次)..."
       auto_reroll_reconnect || yellow "本次重连失败,继续下一次。"
       sleep 3
-      test_egress; record_current_ipv6_unmarked "自动刷IP第${total}次"
+      test_egress; update_last_result
       if [ "${TEST_FAIL:-1}" = "0" ]; then
         green "自动刷 IP 成功,新出口检测通过,停止刷 IP。"
         AUTO_REROLLING=0; reroll_finish; return 0
@@ -1133,7 +1138,7 @@ install_all() {
   write_router_config
   install_router_service
   test_egress
-  record_current_ipv6_unmarked "选项1安装/重连"
+  update_last_result
   maybe_auto_reroll
   echo
   green "安装完毕。节点尚未接入 WARP,已回到菜单:选 2 逐项接入,或选 3 快捷接入;选 0 退出。"
@@ -1186,7 +1191,7 @@ main_menu() {
   echo "  5) 卸载 (自动先解除节点 WARP 接入,再停通道)"
   echo "  6) 出口送中时重新申请 WARP 账户 (换出口 IP)"
   echo "  7) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
-  echo "  8) 查看 IPv6 记录 (选项1/4/6/自动跳IP,带检测通过/风险备注,最近 50 条)"
+  echo "  8) 查看 IPv6 记录 (只记选项4测试和自动跳IP,带检测通过/风险备注,最近 50 条)"
   if [ -f "$STATE_DIR/paused" ]; then echo "  9) 开始刷 (当前:已暂停)"; else echo "  9) 暂停刷 (当前:刷 IP 工作中)"; fi
   echo "  0) 退出"
   case "$(ask "请输入序号" "1")" in
