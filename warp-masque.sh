@@ -1109,7 +1109,7 @@ toggle_pause() { # 菜单9:暂停/恢复本脚本后台监测+自动刷IP(通道
     green "已恢复:后台监测和自动刷 IP 重新工作。"
   else
     : > "$STATE_DIR/paused"
-    yellow "已暂停休息:后台不再监测跳 IP、不再自动刷 IP、不抢节点。通道本身保持运行,手动选 1/4/6 仍可测,选菜单 9 恢复。"
+    yellow "已暂停休息:后台不再监测跳 IP、不再自动刷 IP、不抢节点。通道本身保持运行,手动选 1/4/6 仍可测,选菜单 9 开始刷。"
   fi
 }
 reroll_finish() { # 刷 IP 结束(成功或放弃)后直接执行选项3:双核心全部流量接入本通道并重启
@@ -1187,7 +1187,7 @@ main_menu() {
   echo "  6) 出口送中时重新申请 WARP 账户 (换出口 IP)"
   echo "  7) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
   echo "  8) 查看 IPv6 记录 (选项1/4/6/自动跳IP,带检测通过/风险备注,最近 50 条)"
-  if [ -f "$STATE_DIR/paused" ]; then echo "  9) 恢复后台监测+自动刷 IP (当前:已暂停休息)"; else echo "  9) 暂停后台监测+自动刷 IP (当前:工作中)"; fi
+  if [ -f "$STATE_DIR/paused" ]; then echo "  9) 开始刷 (当前:已暂停)"; else echo "  9) 暂停刷 (当前:刷 IP 工作中)"; fi
   echo "  0) 退出"
   case "$(ask "请输入序号" "1")" in
     1) install_all ;;
