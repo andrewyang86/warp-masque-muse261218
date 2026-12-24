@@ -1077,7 +1077,7 @@ auto_reroll() { # 检测风险后自动刷:每账户选项1最多10次,共3个�
         test_egress; record_current_ipv6_unmarked "自动刷IP换账户"
         if [ "${TEST_FAIL:-1}" = "0" ]; then
           green "自动刷 IP 成功,新出口检测通过,停止刷 IP。"
-          AUTO_REROLLING=0; return 0
+          AUTO_REROLLING=0; reroll_finish; return 0
         fi
       else
         yellow "自动刷 IP:重新注册失败(可能被限速),继续尝试重连。"
@@ -1091,14 +1091,19 @@ auto_reroll() { # 检测风险后自动刷:每账户选项1最多10次,共3个�
       test_egress; record_current_ipv6_unmarked "自动刷IP第${total}次"
       if [ "${TEST_FAIL:-1}" = "0" ]; then
         green "自动刷 IP 成功,新出口检测通过,停止刷 IP。"
-        AUTO_REROLLING=0; return 0
+        AUTO_REROLLING=0; reroll_finish; return 0
       fi
     done
   done
   printf 'risk-exhausted\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
   yellow "自动刷 IP 30 次仍未检测通过,放弃,保留现有 IP。下次从检测通过变检测风险时再自动刷。"
-  AUTO_REROLLING=0
+  AUTO_REROLLING=0; reroll_finish
   return 0
+}
+reroll_finish() { # 刷 IP 结束(成功或放弃)后直接执行选项3:双核心全部流量接入本通道并重启
+  info "自动刷 IP 结束,执行选项 3 快捷接入(sing-box + Xray 全部流量)..."
+  patch_flow singbox quick </dev/null || true
+  patch_flow xray quick </dev/null || true
 }
 maybe_auto_reroll() { # 手动菜单1/4/6测出风险也自动刷
   [ "${TEST_FAIL:-1}" = "0" ] && return 0
