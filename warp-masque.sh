@@ -382,7 +382,7 @@ HISTORY_FILE="$STATE_DIR/ip-history.log"
 LAST_FILE="$STATE_DIR/last-ipv6.txt"
 mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
 
-check_all() { # 跳 IP 后静默全测:Google/YouTube/Amazon/Reddit/PayPal/Barchart/X,全过才通过
+check_all() { # 跳 IP 后静默全测:Google/YouTube/Reddit/PayPal/Barchart/X,全过才通过
   local port="$1" result code page parsed status reason stream_url stream_result stream_code stream_size
   result="$(curl -s --max-time 10 -o /dev/null -D - -A 'Mozilla/5.0' -x "socks5h://127.0.0.1:$port" 'https://www.google.com/search?q=weather&hl=en' 2>/dev/null | grep -iE '^(HTTP|location)' | tr -d '\r' | paste -sd' ' -)"
   case "$result" in *google.com.hk*|*google.cn*|*"/sorry/"*) return 1;; *" 200"*) ;; *) return 1;; esac
@@ -403,9 +403,6 @@ print(p.get("status","")); print((p.get("reason","") or "").replace(chr(10)," ")
   stream_result="$(curl -sL -o /dev/null -w '%{http_code} %{size_download}' --max-time 15 -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' -r '0-65535' -x "socks5h://127.0.0.1:$port" "$stream_url" 2>/dev/null || true)"
   stream_code="${stream_result%% *}"; stream_size="${stream_result##* }"
   { [ "$stream_code" = "200" ] || [ "$stream_code" = "206" ]; } && [ "${stream_size:-0}" -gt 0 ] 2>/dev/null || return 1
-  result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' -x "socks5h://127.0.0.1:$port" 'https://www.amazon.com/' 2>/dev/null || true)"; code="$(printf '%s\n' "$result" | tail -n 1)"
-  printf '%s' "$result" | grep -qiE 'validateCaptcha|Type the characters you see|Enter the characters you see' && return 1
-  [ "$code" = "200" ] && [ "${#result}" -gt 5000 ] || return 1
   result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' -x "socks5h://127.0.0.1:$port" 'https://www.reddit.com/.json?limit=1' 2>/dev/null || true)"; code="$(printf '%s\n' "$result" | tail -n 1)"
   printf '%s' "$result" | grep -qiE 'blocked by network security|blocked due to a network policy|whoa there, pardner' && return 1
   [ "$code" = "200" ] || return 1
@@ -530,22 +527,6 @@ print(url)
   fi
 }
 
-risk_test() { # risk_test <port> <label>;Amazon 未登录验证码/机器人拦截探针
-  local port="$1" label="$2" result code
-  result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' \
-    -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' \
-    -x "socks5h://127.0.0.1:$port" 'https://www.amazon.com/' 2>/dev/null || true)"
-  code="$(printf '%s\n' "$result" | tail -n 1)"
-  if printf '%s' "$result" | grep -qiE 'validateCaptcha|Type the characters you see|Enter the characters you see'; then
-    TEST_FAIL=1; yellow "[$label] Amazon: 触发验证码"
-  elif [ "$code" = "200" ] && [ "${#result}" -gt 5000 ]; then
-    green "[$label] Amazon: 未触发验证码"
-  elif [ "$code" = "202" ] || [ "$code" = "403" ] || [ "$code" = "429" ]; then
-    TEST_FAIL=1; yellow "[$label] Amazon: 触发机器人拦截 (HTTP $code)"
-  else
-    TEST_FAIL=1; yellow "[$label] Amazon: 返回 HTTP ${code:-无响应},不能判断风险"
-  fi
-}
 
 ipv4_risk_test() { # ipv4_risk_test <port> <label>;Reddit/PayPal/Barchart/X 的 WARP IPv4 风险探针
   local port="$1" label="$2" result code
@@ -627,8 +608,6 @@ test_egress() {
   v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
   info "[双栈通道] IPv6出口: ${v6:-获取失败}"
   youtube_test "$DUAL_PORT" "双栈通道"
-  risk_test "$DUAL_PORT" "双栈通道"
-  ipv4_risk_test "$DUAL_PORT" "双栈通道"
 }
 
 # ---------- 配置自动接入 ----------
