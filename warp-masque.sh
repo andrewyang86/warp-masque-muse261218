@@ -346,7 +346,7 @@ EOF
 
 record_ip_history() { # record_ip_history <通道> <出口IP> <Google结果>
   mkdir -p "$(dirname "$IP_HISTORY_FILE")" 2>/dev/null || return 0
-  printf '%s\t%s\t%s\t%s\n' "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S 北京时间(UTC+8)')" "$1" "${2:-获取失败}" "$3" \
+  printf '%s\t%s\t%s\t%s\n' "${2:-获取失败}" "$1" "$3" "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S 北京时间(UTC+8)')" \
     >> "$IP_HISTORY_FILE" 2>/dev/null || true
 }
 
@@ -355,15 +355,15 @@ show_ip_history() {
     info "最近 50 条出口 IP 记录 ($IP_HISTORY_FILE):"
     tail -n 50 "$IP_HISTORY_FILE"
   else
-    yellow "还没有出口 IP 记录。选 1、4 或 6 后会自动记录当次 IPv6(未标记),选 9 可手动标记 y/n。"
+    yellow "还没有出口 IP 记录。选 1、4 或 6 后会自动记录当次 IPv6(手动未标记),选 9 可手动标记 y/n。"
   fi
 }
 
 record_current_ipv6_unmarked() { # $1 = 来源(选项1安装/重连、选项4测试 或 选项6重新申请账号);只记录地址,不做 y/n 标记
   local v6
   v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
-  record_ip_history "$1" "$v6" "未标记"
-  info "已记录本次 IPv6 出口(未标记): ${v6:-获取失败}。需要标记时选 9。"
+  record_ip_history "$1" "$v6" "手动未标记"
+  info "已记录本次 IPv6 出口(手动未标记): ${v6:-获取失败}。需要标记时选 9。"
 }
 
 mark_current_ipv6() {
@@ -384,7 +384,7 @@ mark_current_ipv6() {
   green "已记录: $v6 -> $mark"
 }
 
-install_ip_monitor() { # 后台每分钟检查 IPv6 出口,发现自动跳 IP 就记录(未标记)
+install_ip_monitor() { # 后台每分钟检查 IPv6 出口,发现自动跳 IP 就记录(手动未标记)
   [ "$(id -u)" = "0" ] || return 0
   command -v systemctl >/dev/null 2>&1 || return 0
   [ -f "/etc/systemd/system/$ROUTER_SERVICE.service" ] || return 0
@@ -406,8 +406,8 @@ if [ -z "$last" ]; then
   exit 0
 fi
 if [ "$v6" != "$last" ]; then
-  printf '%s\t%s\t%s\t%s\n' "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S 北京时间(UTC+8)')" \
-    "自动检测IP变化(原:$last)" "$v6" "未标记" >> "$HISTORY_FILE" 2>/dev/null || true
+  printf '%s\t%s\tfrom %s\t%s\t%s\n' "$v6" "自动检测IP变化" "$last" "手动未标记" \
+    "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S 北京时间(UTC+8)')" >> "$HISTORY_FILE" 2>/dev/null || true
   printf '%s\n' "$v6" > "$LAST_FILE"
 fi
 EOS
@@ -1080,7 +1080,7 @@ main_menu() {
   echo "  5) 卸载 (自动先解除节点 WARP 接入,再停通道)"
   echo "  6) 出口送中时重新申请 WARP 账户 (换出口 IP)"
   echo "  7) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
-  echo "  8) 查看 IPv6 记录 (选项1/4/6/自动跳IP未标记 + 我的手动标记,最近 50 条)"
+  echo "  8) 查看 IPv6 记录 (选项1/4/6/自动跳IP手动未标记 + 我的手动标记,最近 50 条)"
   echo "  9) 标记目前的 IPv6 (询问 y=不送中 / n=送中,并记录)"
   echo "  0) 退出"
   case "$(ask "请输入序号" "1")" in
