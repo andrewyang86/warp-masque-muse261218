@@ -430,7 +430,29 @@ if [ -z "$last" ]; then
   printf '%s\n' "$v6" > "$LAST_FILE"
   exit 0
 fi
+now="$(date +%s)"; last_yt=0
+[ -f "$STATE_DIR/last-yt-check.txt" ] && last_yt="$(cat "$STATE_DIR/last-yt-check.txt" 2>/dev/null || echo 0)"
+case "$last_yt" in ''|*[!0-9]*) last_yt=0 ;; esac
+if [ "$v6" = "$last" ] && [ $((now-last_yt)) -ge 600 ]; then
+  # IP 没跳也每 10 分钟测一次 YouTube:同一 IP 后来被标记也能发现
+  printf '%s\n' "$now" > "$STATE_DIR/last-yt-check.txt" 2>/dev/null || true
+  remark="检测风险"; check_all 40002 && remark="检测通过"
+  prev=""; [ -f "$STATE_DIR/last-result.txt" ] && prev="$(cat "$STATE_DIR/last-result.txt" 2>/dev/null || true)"
+  if [ "$remark" = "检测通过" ]; then
+    printf 'pass\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
+  elif [ "$prev" = "pass" ] || [ -z "$prev" ]; then
+    printf '%s\t%s\t%s\t%s\n' "$v6" "定时检测风险" "$remark" "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S 北京时间(UTC+8)')" >> "$HISTORY_FILE" 2>/dev/null || true
+    tmp_script="$(mktemp /tmp/warp-masque-reroll.XXXXXX.sh)"
+    if curl -fsSL --max-time 30 https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh -o "$tmp_script"; then
+      WARP_AUTO_REROLL=1 bash "$tmp_script" || true
+    fi
+    rm -f "$tmp_script"
+  else
+    printf 'risk\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
+  fi
+fi
 if [ "$v6" != "$last" ]; then
+  printf '%s\n' "$(date +%s)" > "$STATE_DIR/last-yt-check.txt" 2>/dev/null || true
   remark="检测风险"; check_all 40002 && remark="检测通过"
   printf '%s\t%s\tfrom %s\t%s\t%s\n' "$v6" "自动检测IP变化" "$last" "$remark" \
     "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S 北京时间(UTC+8)')" >> "$HISTORY_FILE" 2>/dev/null || true
@@ -1075,7 +1097,7 @@ auto_reroll() { # 检测风险后自动刷:每账户选项1最多10次,共3个�
         test_egress; update_last_result
         if [ "${TEST_FAIL:-1}" = "0" ]; then
           green "自动刷 IP 成功,新出口检测通过,停止刷 IP。"
-          AUTO_REROLLING=0; reroll_finish; return 0
+          AUTO_REROLLING=0; record_current_ipv6_unmarked "刷IP完成" "${TEST_IPV6:-}"; reroll_finish; return 0
         fi
       else
         yellow "自动刷 IP:重新注册失败(可能被限速),继续尝试重连。"
@@ -1089,13 +1111,13 @@ auto_reroll() { # 检测风险后自动刷:每账户选项1最多10次,共3个�
       test_egress; update_last_result
       if [ "${TEST_FAIL:-1}" = "0" ]; then
         green "自动刷 IP 成功,新出口检测通过,停止刷 IP。"
-        AUTO_REROLLING=0; reroll_finish; return 0
+        AUTO_REROLLING=0; record_current_ipv6_unmarked "刷IP完成" "${TEST_IPV6:-}"; reroll_finish; return 0
       fi
     done
   done
   printf 'risk-exhausted\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
   yellow "自动刷 IP 90 次仍未检测通过,放弃,保留现有 IP。下次从检测通过变检测风险时再自动刷。"
-  AUTO_REROLLING=0; reroll_finish
+  AUTO_REROLLING=0; record_current_ipv6_unmarked "刷IP完成" "${TEST_IPV6:-}"; reroll_finish
   return 0
 }
 toggle_pause() { # 菜单9:暂停/恢复本脚本后台监测+自动刷IP(通道本身不停)
