@@ -228,7 +228,7 @@ reregister_warp() {
     || die "重新注册失败(可能被限速),等几分钟后重跑本脚本选 6 再试;在此之前 WARP 未连接"
   configure_and_connect_warp
   test_egress
-  update_last_result
+  record_current_ipv6_unmarked "选项6重新申请账号"
   maybe_auto_reroll
   green "重新申请完成。节点配置不用改,通道端口不变;如果新出口还是送中,不要连续反复申请,先等一段时间。"
 }
@@ -356,7 +356,7 @@ show_ip_history() {
     info "最近 50 条出口 IP 记录 ($IP_HISTORY_FILE):"
     tail -n 50 "$IP_HISTORY_FILE"
   else
-    yellow "还没有出口 IP 记录。选 4 测试或后台检测到自动跳 IP 后会记录当次 IPv6 和检测备注(通过/风险)。"
+    yellow "还没有出口 IP 记录。选 1/4/6/8 或后台检测到自动跳 IP 后会记录当次 IPv6 和检测备注(通过/风险)。"
   fi
 }
 
@@ -401,10 +401,8 @@ mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
 # 自动刷 IP 进行中时不监测:刷的过程换的地址不算自动跳IP,刷完脚本会同步旧地址
 flock -n "$STATE_DIR/reroll.lock" true 2>/dev/null || exit 0
 
-check_all() { # 跳 IP 后静默全测:Google/YouTube,全过才通过
+check_all() { # 跳 IP 后静默测 YouTube
   local port="$1" result code page parsed status reason stream_url stream_result stream_code stream_size
-  result="$(curl -s --max-time 10 -o /dev/null -D - -A 'Mozilla/5.0' -x "socks5h://127.0.0.1:$port" 'https://www.google.com/search?q=weather&hl=en' 2>/dev/null | grep -iE '^(HTTP|location)' | tr -d '\r' | paste -sd' ' -)"
-  case "$result" in *google.com.hk*|*google.cn*|*"/sorry/"*) return 1;; *" 200"*) ;; *) return 1;; esac
   page="$(curl -s --compressed --max-time 15 -H 'Content-Type: application/json' -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' -H 'X-YouTube-Client-Name: 3' -H 'X-YouTube-Client-Version: 20.10.38' --data '{"context":{"client":{"clientName":"ANDROID","clientVersion":"20.10.38","androidSdkVersion":34,"hl":"en","gl":"US"}},"videoId":"aqz-KE-bpKQ"}' -x "socks5h://127.0.0.1:$port" 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false' 2>/dev/null || true)"
   [ -n "$page" ] || return 1
   parsed="$(printf '%s' "$page" | python3 -c '
@@ -551,24 +549,8 @@ print(url)
 
 
 
-test_egress() {
+test_egress() { # 只测 YouTube 安卓端(双栈通道)
   TEST_FAIL=0
-  local name port ip google
-  for pair in "只IPv4通道:$V4_PORT" "双栈通道:$DUAL_PORT" "只IPv6通道:$V6_PORT" "IPv6WARP+IPv4本地通道:$FAMILY_PORT"; do
-    name="${pair%%:*}"; port="${pair##*:}"
-    ip="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$port" https://api64.ipify.org 2>/dev/null)"
-    google="$(curl -s --max-time 10 -o /dev/null -D - -A 'Mozilla/5.0' \
-      -x "socks5h://127.0.0.1:$port" 'https://www.google.com/search?q=weather&hl=en' 2>/dev/null \
-      | grep -iE '^(HTTP|location)' | tr -d '\r' | paste -sd' ' -)"
-    info "[$name] 出口IP: ${ip:-获取失败}"
-    info "[$name] Google: ${google:-无响应}"
-    case "$google" in
-      *google.com.hk*|*google.cn*) [ "$port" = "$DUAL_PORT" ] && TEST_FAIL=1; yellow "[$name] Google 跳香港/大陆,此通道出口已送中,可重连或换注册再测" ;;
-      *"/sorry/"*) [ "$port" = "$DUAL_PORT" ] && TEST_FAIL=1; yellow "[$name] Google 弹人机验证,此出口被标记,可重连或换注册再测" ;;
-      *" 200"*) green "[$name] Google 正常,不送中" ;;
-      *) [ "$port" = "$DUAL_PORT" ] && TEST_FAIL=1; yellow "[$name] Google 无明确结果,不能判断是否送中" ;;
-    esac
-  done
   local v6
   v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
   info "[双栈通道] IPv6出口: ${v6:-获取失败}"
@@ -1150,7 +1132,7 @@ install_all() {
   write_router_config
   install_router_service
   test_egress
-  update_last_result
+  record_current_ipv6_unmarked "选项1安装/重连"
   maybe_auto_reroll
   echo
   green "安装完毕。节点尚未接入 WARP,已回到菜单:选 2 逐项接入,或选 3 快捷接入;选 0 退出。"
@@ -1199,11 +1181,11 @@ main_menu() {
   echo "  1) 一键安装 WARP(MASQUE) + 四通道 (只安装,不接入节点)"
   echo "  2) 只改节点配置接入 (sing-box / Xray,逐项选择通道和范围)"
   echo "  3) 快捷接入 (sing-box + Xray 直接套双栈 WARP,全部流量,自动重启)"
-  echo "  4) 测试四个通道的出口 IP 和 Google 是否送中"
+  echo "  4) 测试 YouTube 安卓端能否播放"
   echo "  5) 卸载 (自动先解除节点 WARP 接入,再停通道)"
   echo "  6) 出口送中时重新申请 WARP 账户 (换出口 IP)"
   echo "  7) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
-  echo "  8) 查看 IPv6 记录 (只记选项4测试和自动跳IP,带检测通过/风险备注,最近 50 条)"
+  echo "  8) 查看 IPv6 记录 (先测 YouTube 并记录,风险自动刷;最近 50 条)"
   if [ -f "$STATE_DIR/paused" ]; then echo "  9) 开始刷 (当前:已暂停)"; else echo "  9) 暂停刷 (当前:刷 IP 工作中)"; fi
   echo "  0) 退出"
   case "$(ask "请输入序号" "1")" in
@@ -1226,7 +1208,7 @@ main_menu() {
       confirm "解除 sing-box 的 WARP 接入吗?" && unpatch_flow singbox
       confirm "解除 Xray 的 WARP 接入吗?" && unpatch_flow xray
       ;;
-    8) show_ip_history ;;
+    8) test_egress; record_current_ipv6_unmarked "选项8查看记录"; maybe_auto_reroll; show_ip_history ;;
     9) toggle_pause ;;
     0) info "已退出"; break ;;
     *) yellow "无效序号,请重新选择" ;;
