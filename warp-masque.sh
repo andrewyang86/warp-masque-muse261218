@@ -356,7 +356,7 @@ show_ip_history() {
     info "最近 50 条出口 IP 记录 ($IP_HISTORY_FILE):"
     tail -n 50 "$IP_HISTORY_FILE"
   else
-    yellow "还没有出口 IP 记录。选 1/4/6/8 或后台检测到自动跳 IP 后会记录当次 IPv6 和检测备注(通过/风险)。"
+    yellow "还没有出口 IP 记录。选 1/6/8 或后台检测到自动跳 IP 后会记录当次 IPv6 和检测备注(通过/风险)。"
   fi
 }
 
@@ -1106,7 +1106,7 @@ toggle_pause() { # 菜单9:暂停/恢复本脚本后台监测+自动刷IP(通道
     green "已恢复:后台监测和自动刷 IP 重新工作。"
   else
     : > "$STATE_DIR/paused"
-    yellow "已暂停休息:后台不再监测跳 IP、不再自动刷 IP、不抢节点。通道本身保持运行,手动选 1/4/6 仍可测,选菜单 9 开始刷。"
+    yellow "已暂停休息:后台不再监测跳 IP、不再自动刷 IP、不抢节点。通道本身保持运行,手动选 1/4/6 仍可测,选菜单 4 开始刷。"
   fi
 }
 reroll_finish() { # 刷 IP 结束(成功或放弃)后直接执行选项3:双核心全部流量接入本通道并重启
@@ -1116,11 +1116,11 @@ reroll_finish() { # 刷 IP 结束(成功或放弃)后直接执行选项3:双核�
   patch_flow xray quick </dev/null || true
 }
 maybe_auto_reroll_or_finish() { # 选项1/6:通过直接执行选项3,风险自动刷(暂停时都不做)
-  [ -f "$STATE_DIR/paused" ] && { yellow "本脚本已暂停(休息中),不自动刷 IP、不执行选项 3。选菜单 9 开始刷。"; return 0; }
+  [ -f "$STATE_DIR/paused" ] && { yellow "本脚本已暂停(休息中),不自动刷 IP、不执行选项 3。选菜单 4 开始刷。"; return 0; }
   if [ "${TEST_FAIL:-1}" = "0" ]; then reroll_finish; else auto_reroll; fi
 }
 maybe_auto_reroll() { # 手动菜单1/4/6测出风险也自动刷(暂停休息时不刷)
-  [ -f "$STATE_DIR/paused" ] && { yellow "本脚本已暂停(休息中),不自动刷 IP。选菜单 9 开始刷。"; return 0; }
+  [ -f "$STATE_DIR/paused" ] && { yellow "本脚本已暂停(休息中),不自动刷 IP。选菜单 4 开始刷。"; return 0; }
   [ "${TEST_FAIL:-1}" = "0" ] && return 0
   [ "${AUTO_REROLLING:-0}" = "1" ] && return 0
   auto_reroll
@@ -1185,12 +1185,11 @@ main_menu() {
   echo "  1) 一键安装 WARP(MASQUE) + 四通道 (只安装,不接入节点)"
   echo "  2) 只改节点配置接入 (sing-box / Xray,逐项选择通道和范围)"
   echo "  3) 快捷接入 (sing-box + Xray 直接套双栈 WARP,全部流量,自动重启)"
-  echo "  4) 测试 YouTube 安卓端能否播放"
+  if [ -f "$STATE_DIR/paused" ]; then echo "  4) 开始刷 (当前:已暂停)"; else echo "  4) 暂停刷 (当前:刷 IP 工作中)"; fi
   echo "  5) 卸载 (自动先解除节点 WARP 接入,再停通道)"
   echo "  6) 出口送中时重新申请 WARP 账户 (换出口 IP)"
   echo "  7) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
   echo "  8) 查看 IPv6 记录 (先测 YouTube 并记录,风险自动刷;最近 50 条)"
-  if [ -f "$STATE_DIR/paused" ]; then echo "  9) 开始刷 (当前:已暂停)"; else echo "  9) 暂停刷 (当前:刷 IP 工作中)"; fi
   echo "  0) 退出"
   case "$(ask "请输入序号" "1")" in
     1) install_all ;;
@@ -1204,7 +1203,7 @@ main_menu() {
       patch_flow singbox quick
       patch_flow xray quick
       ;;
-    4) test_egress; record_current_ipv6_unmarked "选项4测试"; maybe_auto_reroll ;;
+    4) toggle_pause ;;
     5) uninstall_all ;;
     6) reregister_warp ;;
     7)
@@ -1213,7 +1212,6 @@ main_menu() {
       confirm "解除 Xray 的 WARP 接入吗?" && unpatch_flow xray
       ;;
     8) test_egress; record_current_ipv6_unmarked "选项8查看记录"; maybe_auto_reroll; show_ip_history ;;
-    9) toggle_pause ;;
     0) info "已退出"; break ;;
     *) yellow "无效序号,请重新选择" ;;
   esac
