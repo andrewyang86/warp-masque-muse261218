@@ -355,36 +355,20 @@ show_ip_history() {
     info "最近 50 条出口 IP 记录 ($IP_HISTORY_FILE):"
     tail -n 50 "$IP_HISTORY_FILE"
   else
-    yellow "还没有出口 IP 记录。选 1、4 或 6 后会自动记录当次 IPv6(手动未标记),选 9 可手动标记 y/n。"
+    yellow "还没有出口 IP 记录。选 1、4 或 6 后会自动记录当次 IPv6 和检测备注(通过/风险)。"
   fi
 }
 
 record_current_ipv6_unmarked() { # $1 = 来源(选项1安装/重连、选项4测试 或 选项6重新申请账号);只记录地址,不做 y/n 标记
   local v6
   v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
-  record_ip_history "$1" "$v6" "手动未标记"
-  info "已记录本次 IPv6 出口(手动未标记): ${v6:-获取失败}。需要标记时选 9。"
+  local remark="检测通过"; [ "${TEST_FAIL:-1}" = "0" ] || remark="检测风险"
+  record_ip_history "$1" "$v6" "$remark"
+  info "已记录本次 IPv6 出口($remark): ${v6:-获取失败}。"
 }
 
-mark_current_ipv6() {
-  local v6 ans mark
-  v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
-  if [ -z "$v6" ]; then
-    yellow "获取不到目前的 IPv6 出口,请先确认 WARP 和双栈通道正常(选 4 测试)。"
-    return 0
-  fi
-  info "目前的 IPv6 出口: $v6"
-  ans="$(ask "这个 IPv6 目前不送中吗? y=不送中/可用 n=送中/不可用 (y/n)" "")"
-  case "$ans" in
-    y|Y|yes|YES) mark="手动标记:y,不送中/可用" ;;
-    n|N|no|NO) mark="手动标记:n,送中/不可用" ;;
-    *) yellow "未输入 y 或 n,已取消标记。"; return 0 ;;
-  esac
-  record_ip_history "手动标记IPv6" "$v6" "$mark"
-  green "已记录: $v6 -> $mark"
-}
 
-install_ip_monitor() { # 后台每分钟检查 IPv6 出口,发现自动跳 IP 就记录(手动未标记)
+install_ip_monitor() { # 后台每分钟检查 IPv6 出口,发现自动跳 IP 就全测并记录检测备注
   [ "$(id -u)" = "0" ] || return 0
   command -v systemctl >/dev/null 2>&1 || return 0
   [ -f "/etc/systemd/system/$ROUTER_SERVICE.service" ] || return 0
@@ -397,6 +381,44 @@ STATE_DIR=/etc/warp-masque
 HISTORY_FILE="$STATE_DIR/ip-history.log"
 LAST_FILE="$STATE_DIR/last-ipv6.txt"
 mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
+
+check_all() { # 跳 IP 后静默全测:Google/YouTube/Amazon/Reddit/PayPal/Barchart/X,全过才通过
+  local port="$1" result code page parsed status reason stream_url stream_result stream_code stream_size
+  result="$(curl -s --max-time 10 -o /dev/null -D - -A 'Mozilla/5.0' -x "socks5h://127.0.0.1:$port" 'https://www.google.com/search?q=weather&hl=en' 2>/dev/null | grep -iE '^(HTTP|location)' | tr -d '\r' | paste -sd' ' -)"
+  case "$result" in *google.com.hk*|*google.cn*|*"/sorry/"*) return 1;; *" 200"*) ;; *) return 1;; esac
+  page="$(curl -s --compressed --max-time 15 -H 'Content-Type: application/json' -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' -H 'X-YouTube-Client-Name: 3' -H 'X-YouTube-Client-Version: 20.10.38' --data '{"context":{"client":{"clientName":"ANDROID","clientVersion":"20.10.38","androidSdkVersion":34,"hl":"en","gl":"US"}},"videoId":"aqz-KE-bpKQ"}' -x "socks5h://127.0.0.1:$port" 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false' 2>/dev/null || true)"
+  [ -n "$page" ] || return 1
+  parsed="$(printf '%s' "$page" | python3 -c '
+import json, sys
+try: d=json.load(sys.stdin)
+except Exception: print(""); print(""); print(""); raise SystemExit
+p=d.get("playabilityStatus") or {}
+formats=(d.get("streamingData") or {}).get("adaptiveFormats") or []
+url=next((f.get("url","") for f in formats if f.get("url")),"")
+print(p.get("status","")); print((p.get("reason","") or "").replace(chr(10)," ")); print(url)
+' 2>/dev/null || true)"
+  status="$(printf '%s\n' "$parsed" | sed -n '1p')"; reason="$(printf '%s\n' "$parsed" | sed -n '2p')"; stream_url="$(printf '%s\n' "$parsed" | sed -n '3p')"
+  printf '%s' "$reason" | grep -qi 'not a bot' && return 1
+  [ "$status" = "OK" ] && [ -n "$stream_url" ] || return 1
+  stream_result="$(curl -sL -o /dev/null -w '%{http_code} %{size_download}' --max-time 15 -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' -r '0-65535' -x "socks5h://127.0.0.1:$port" "$stream_url" 2>/dev/null || true)"
+  stream_code="${stream_result%% *}"; stream_size="${stream_result##* }"
+  { [ "$stream_code" = "200" ] || [ "$stream_code" = "206" ]; } && [ "${stream_size:-0}" -gt 0 ] 2>/dev/null || return 1
+  result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' -x "socks5h://127.0.0.1:$port" 'https://www.amazon.com/' 2>/dev/null || true)"; code="$(printf '%s\n' "$result" | tail -n 1)"
+  printf '%s' "$result" | grep -qiE 'validateCaptcha|Type the characters you see|Enter the characters you see' && return 1
+  [ "$code" = "200" ] && [ "${#result}" -gt 5000 ] || return 1
+  result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' -x "socks5h://127.0.0.1:$port" 'https://www.reddit.com/.json?limit=1' 2>/dev/null || true)"; code="$(printf '%s\n' "$result" | tail -n 1)"
+  printf '%s' "$result" | grep -qiE 'blocked by network security|blocked due to a network policy|whoa there, pardner' && return 1
+  [ "$code" = "200" ] || return 1
+  result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' -x "socks5h://127.0.0.1:$port" 'https://www.paypal.com/signin' 2>/dev/null || true)"; code="$(printf '%s\n' "$result" | tail -n 1)"
+  printf '%s' "$result" | grep -qiE 'security challenge|verify your identity|unusual activity' && return 1
+  [ "$code" = "200" ] && [ "${#result}" -gt 5000 ] || return 1
+  result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' -x "socks5h://127.0.0.1:$port" 'https://www.barchart.com/' 2>/dev/null || true)"; code="$(printf '%s\n' "$result" | tail -n 1)"
+  [ "$code" = "200" ] && [ "${#result}" -gt 5000 ] || return 1
+  result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' -x "socks5h://127.0.0.1:$port" 'https://x.com/login' 2>/dev/null || true)"; code="$(printf '%s\n' "$result" | tail -n 1)"
+  printf '%s' "$result" | grep -qiE 'suspicious activity|unusual activity|verify your identity|automated behavior' && return 1
+  [ "$code" = "200" ] || return 1
+  return 0
+}
 v6="$(curl -s --max-time 10 --socks5-hostname 127.0.0.1:40002 https://api6.ipify.org 2>/dev/null || true)"
 [ -n "$v6" ] || exit 0
 last=""
@@ -406,7 +428,8 @@ if [ -z "$last" ]; then
   exit 0
 fi
 if [ "$v6" != "$last" ]; then
-  printf '%s\t%s\tfrom %s\t%s\t%s\n' "$v6" "自动检测IP变化" "$last" "手动未标记" \
+  remark="检测风险"; check_all 40002 && remark="检测通过"
+  printf '%s\t%s\tfrom %s\t%s\t%s\n' "$v6" "自动检测IP变化" "$last" "$remark" \
     "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S 北京时间(UTC+8)')" >> "$HISTORY_FILE" 2>/dev/null || true
   printf '%s\n' "$v6" > "$LAST_FILE"
 fi
@@ -448,6 +471,63 @@ remove_ip_monitor() { # 卸载时停掉自动跳 IP 监测;历史记录保留
 
 youtube_test() { # youtube_test <port> <label>;安卓客户端未登录播放+视频流检测
   local port="$1" label="$2" page parsed status reason stream_url stream_result stream_code stream_size
+  page="$(curl -s --compressed --max-time 15 \
+    -H 'Content-Type: application/json' \
+    -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' \
+    -H 'X-YouTube-Client-Name: 3' \
+    -H 'X-YouTube-Client-Version: 20.10.38' \
+    --data '{"context":{"client":{"clientName":"ANDROID","clientVersion":"20.10.38","androidSdkVersion":34,"hl":"en","gl":"US"}},"videoId":"aqz-KE-bpKQ"}' \
+    -x "socks5h://127.0.0.1:$port" \
+    'https://www.youtube.com/youtubei/v1/player?prettyPrint=false' 2>/dev/null || true)"
+  if [ -z "$page" ]; then
+    TEST_FAIL=1; yellow "[$label] YouTube安卓端: 无响应,不能判断是否被标记"
+    return 0
+  fi
+  parsed="$(printf '%s' "$page" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print(""); print(""); print(""); raise SystemExit
+p = d.get("playabilityStatus") or {}
+formats = (d.get("streamingData") or {}).get("adaptiveFormats") or []
+url = next((f.get("url", "") for f in formats if f.get("url")), "")
+print(p.get("status", ""))
+print((p.get("reason", "") or "").replace(chr(10), " "))
+print(url)
+' 2>/dev/null || true)"
+  status="$(printf '%s
+' "$parsed" | sed -n '1p')"
+  reason="$(printf '%s
+' "$parsed" | sed -n '2p')"
+  stream_url="$(printf '%s
+' "$parsed" | sed -n '3p')"
+  if printf '%s' "$reason" | grep -qi 'not a bot'; then
+    TEST_FAIL=1; yellow "[$label] YouTube安卓端: 被要求登录确认不是机器人,此出口被标记"
+    return 0
+  fi
+  if [ "$status" != "OK" ]; then
+    if [ -n "$status" ]; then
+      TEST_FAIL=1; yellow "[$label] YouTube安卓端: 播放状态 $status,不能确认可正常播放"
+    else
+      TEST_FAIL=1; yellow "[$label] YouTube安卓端: 未拿到播放状态,不能判断是否被标记"
+    fi
+    return 0
+  fi
+  if [ -z "$stream_url" ]; then
+    TEST_FAIL=1; yellow "[$label] YouTube安卓端: 播放状态 OK,但未拿到视频流地址,不能确认可播放"
+    return 0
+  fi
+  stream_result="$(curl -sL -o /dev/null -w '%{http_code} %{size_download}' --max-time 15 \
+    -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' \
+    -r '0-65535' -x "socks5h://127.0.0.1:$port" "$stream_url" 2>/dev/null || true)"
+  stream_code="${stream_result%% *}"
+  stream_size="${stream_result##* }"
+  if { [ "$stream_code" = "200" ] || [ "$stream_code" = "206" ]; } && [ "${stream_size:-0}" -gt 0 ] 2>/dev/null; then
+    green "[$label] YouTube安卓端: 可正常播放 (未登录,已取到 ${stream_size} 字节视频流)"
+  else
+    TEST_FAIL=1; yellow "[$label] YouTube安卓端: 播放状态 OK,但视频流获取失败 (HTTP ${stream_code:-无响应})"
+  fi
 }
 
 risk_test() { # risk_test <port> <label>;Amazon 未登录验证码/机器人拦截探针
@@ -457,13 +537,13 @@ risk_test() { # risk_test <port> <label>;Amazon 未登录验证码/机器人拦�
     -x "socks5h://127.0.0.1:$port" 'https://www.amazon.com/' 2>/dev/null || true)"
   code="$(printf '%s\n' "$result" | tail -n 1)"
   if printf '%s' "$result" | grep -qiE 'validateCaptcha|Type the characters you see|Enter the characters you see'; then
-    yellow "[$label] Amazon: 触发验证码"
+    TEST_FAIL=1; yellow "[$label] Amazon: 触发验证码"
   elif [ "$code" = "200" ] && [ "${#result}" -gt 5000 ]; then
     green "[$label] Amazon: 未触发验证码"
   elif [ "$code" = "202" ] || [ "$code" = "403" ] || [ "$code" = "429" ]; then
-    yellow "[$label] Amazon: 触发机器人拦截 (HTTP $code)"
+    TEST_FAIL=1; yellow "[$label] Amazon: 触发机器人拦截 (HTTP $code)"
   else
-    yellow "[$label] Amazon: 返回 HTTP ${code:-无响应},不能判断风险"
+    TEST_FAIL=1; yellow "[$label] Amazon: 返回 HTTP ${code:-无响应},不能判断风险"
   fi
 }
 
@@ -474,13 +554,13 @@ ipv4_risk_test() { # ipv4_risk_test <port> <label>;Reddit/PayPal/Barchart/X 的 
     -x "socks5h://127.0.0.1:$port" 'https://www.reddit.com/.json?limit=1' 2>/dev/null || true)"
   code="$(printf '%s\n' "$result" | tail -n 1)"
   if printf '%s' "$result" | grep -qiE 'blocked by network security|blocked due to a network policy|whoa there, pardner'; then
-    yellow "[$label] Reddit(IPv4): 触发网络安全拦截"
+    TEST_FAIL=1; yellow "[$label] Reddit(IPv4): 触发网络安全拦截"
   elif [ "$code" = "200" ]; then
     green "[$label] Reddit(IPv4): 未触发网络安全拦截"
   elif [ "$code" = "403" ] || [ "$code" = "429" ]; then
-    yellow "[$label] Reddit(IPv4): 触发网络安全拦截 (HTTP $code)"
+    TEST_FAIL=1; yellow "[$label] Reddit(IPv4): 触发网络安全拦截 (HTTP $code)"
   else
-    yellow "[$label] Reddit(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
+    TEST_FAIL=1; yellow "[$label] Reddit(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
   fi
 
   result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' \
@@ -489,13 +569,13 @@ ipv4_risk_test() { # ipv4_risk_test <port> <label>;Reddit/PayPal/Barchart/X 的 
   code="$(printf '%s\n' "$result" | tail -n 1)"
   # 正常登录页脚本里也可能有 captcha 字样,只认明确的安全挑战文案和状态码
   if printf '%s' "$result" | grep -qiE 'security challenge|verify your identity|unusual activity'; then
-    yellow "[$label] PayPal(IPv4): 触发安全验证"
+    TEST_FAIL=1; yellow "[$label] PayPal(IPv4): 触发安全验证"
   elif [ "$code" = "200" ] && [ "${#result}" -gt 5000 ]; then
     green "[$label] PayPal(IPv4): 未触发安全验证"
   elif [ "$code" = "202" ] || [ "$code" = "403" ] || [ "$code" = "429" ]; then
-    yellow "[$label] PayPal(IPv4): 触发安全验证 (HTTP $code)"
+    TEST_FAIL=1; yellow "[$label] PayPal(IPv4): 触发安全验证 (HTTP $code)"
   else
-    yellow "[$label] PayPal(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
+    TEST_FAIL=1; yellow "[$label] PayPal(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
   fi
 
   result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' \
@@ -505,9 +585,9 @@ ipv4_risk_test() { # ipv4_risk_test <port> <label>;Reddit/PayPal/Barchart/X 的 
   if [ "$code" = "200" ] && [ "${#result}" -gt 5000 ]; then
     green "[$label] Barchart(IPv4): 未触发机器人拦截"
   elif [ "$code" = "202" ] || [ "$code" = "403" ] || [ "$code" = "429" ]; then
-    yellow "[$label] Barchart(IPv4): 触发机器人拦截 (HTTP $code)"
+    TEST_FAIL=1; yellow "[$label] Barchart(IPv4): 触发机器人拦截 (HTTP $code)"
   else
-    yellow "[$label] Barchart(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
+    TEST_FAIL=1; yellow "[$label] Barchart(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
   fi
 
   result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' \
@@ -515,17 +595,18 @@ ipv4_risk_test() { # ipv4_risk_test <port> <label>;Reddit/PayPal/Barchart/X 的 
     -x "socks5h://127.0.0.1:$port" 'https://x.com/login' 2>/dev/null || true)"
   code="$(printf '%s\n' "$result" | tail -n 1)"
   if printf '%s' "$result" | grep -qiE 'suspicious activity|unusual activity|verify your identity|automated behavior'; then
-    yellow "[$label] X(IPv4): 触发安全验证"
+    TEST_FAIL=1; yellow "[$label] X(IPv4): 触发安全验证"
   elif [ "$code" = "200" ]; then
     green "[$label] X(IPv4): 未触发安全验证"
   elif [ "$code" = "202" ] || [ "$code" = "403" ] || [ "$code" = "429" ]; then
-    yellow "[$label] X(IPv4): 触发安全验证 (HTTP $code)"
+    TEST_FAIL=1; yellow "[$label] X(IPv4): 触发安全验证 (HTTP $code)"
   else
-    yellow "[$label] X(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
+    TEST_FAIL=1; yellow "[$label] X(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
   fi
 }
 
 test_egress() {
+  TEST_FAIL=0
   local name port ip google
   for pair in "只IPv4通道:$V4_PORT" "双栈通道:$DUAL_PORT" "只IPv6通道:$V6_PORT" "IPv6WARP+IPv4本地通道:$FAMILY_PORT"; do
     name="${pair%%:*}"; port="${pair##*:}"
@@ -536,9 +617,10 @@ test_egress() {
     info "[$name] 出口IP: ${ip:-获取失败}"
     info "[$name] Google: ${google:-无响应}"
     case "$google" in
-      *google.com.hk*|*google.cn*) yellow "[$name] Google 跳香港/大陆,此通道出口已送中,可重连或换注册再测" ;;
-      *"/sorry/"*) yellow "[$name] Google 弹人机验证,此出口被标记,可重连或换注册再测" ;;
+      *google.com.hk*|*google.cn*) [ "$port" = "$DUAL_PORT" ] && TEST_FAIL=1; yellow "[$name] Google 跳香港/大陆,此通道出口已送中,可重连或换注册再测" ;;
+      *"/sorry/"*) [ "$port" = "$DUAL_PORT" ] && TEST_FAIL=1; yellow "[$name] Google 弹人机验证,此出口被标记,可重连或换注册再测" ;;
       *" 200"*) green "[$name] Google 正常,不送中" ;;
+      *) [ "$port" = "$DUAL_PORT" ] && TEST_FAIL=1; yellow "[$name] Google 无明确结果,不能判断是否送中" ;;
     esac
   done
   local v6
@@ -1100,8 +1182,7 @@ main_menu() {
   echo "  5) 卸载 (自动先解除节点 WARP 接入,再停通道)"
   echo "  6) 出口送中时重新申请 WARP 账户 (换出口 IP)"
   echo "  7) 解除节点 WARP 接入,恢复 VPS 原出口 (保留 WARP 通道)"
-  echo "  8) 查看 IPv6 记录 (选项1/4/6/自动跳IP手动未标记 + 我的手动标记,最近 50 条)"
-  echo "  9) 标记目前的 IPv6 (询问 y=不送中 / n=送中,并记录)"
+  echo "  8) 查看 IPv6 记录 (选项1/4/6/自动跳IP,带检测通过/风险备注,最近 50 条)"
   echo "  0) 退出"
   case "$(ask "请输入序号" "1")" in
     1) install_all ;;
@@ -1124,7 +1205,6 @@ main_menu() {
       confirm "解除 Xray 的 WARP 接入吗?" && unpatch_flow xray
       ;;
     8) show_ip_history ;;
-    9) mark_current_ipv6 ;;
     0) info "已退出"; break ;;
     *) yellow "无效序号,请重新选择" ;;
   esac
