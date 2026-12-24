@@ -507,6 +507,92 @@ print(url)
   fi
 }
 
+risk_test() { # risk_test <port> <label>;Amazon/eBay/LinkedIn 未登录验证码/机器人拦截探针
+  local port="$1" label="$2" page
+  page="$(curl -sL --compressed --max-time 15 \
+    -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' \
+    -x "socks5h://127.0.0.1:$port" 'https://www.amazon.com/' 2>/dev/null || true)"
+  if [ -z "$page" ]; then
+    yellow "[$label] Amazon: 无响应,不能判断风险"
+  elif printf '%s' "$page" | grep -qiE 'validateCaptcha|Type the characters you see|Enter the characters you see'; then
+    yellow "[$label] Amazon: 触发验证码"
+  else
+    green "[$label] Amazon: 未触发验证码"
+  fi
+
+  page="$(curl -sL --compressed --max-time 15 \
+    -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' \
+    -x "socks5h://127.0.0.1:$port" 'https://www.ebay.com/' 2>/dev/null || true)"
+  if [ -z "$page" ]; then
+    yellow "[$label] eBay: 无响应,不能判断风险"
+  elif printf '%s' "$page" | grep -qiE 'Pardon Our Interruption|verify yourself|automated access'; then
+    yellow "[$label] eBay: 触发机器人拦截"
+  else
+    green "[$label] eBay: 未触发机器人拦截"
+  fi
+
+  page="$(curl -sL --compressed --max-time 15 \
+    -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' \
+    -x "socks5h://127.0.0.1:$port" 'https://www.linkedin.com/login' 2>/dev/null || true)"
+  if [ -z "$page" ]; then
+    yellow "[$label] LinkedIn: 无响应,不能判断风险"
+  elif printf '%s' "$page" | grep -qiE 'authwall|captcha|security verification|unusual activity'; then
+    yellow "[$label] LinkedIn: 触发安全验证"
+  else
+    green "[$label] LinkedIn: 未触发安全验证"
+  fi
+}
+
+ipv4_risk_test() { # ipv4_risk_test <port> <label>;Reddit/PayPal/Barchart/X 的 WARP IPv4 风险探针
+  local port="$1" label="$2" page result code
+  page="$(curl -sL --compressed --max-time 15 \
+    -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' \
+    -x "socks5h://127.0.0.1:$port" 'https://www.reddit.com/.json?limit=1' 2>/dev/null || true)"
+  if [ -z "$page" ]; then
+    yellow "[$label] Reddit(IPv4): 无响应,不能判断风险"
+  elif printf '%s' "$page" | grep -qiE 'blocked by network security|blocked due to a network policy|whoa there, pardner'; then
+    yellow "[$label] Reddit(IPv4): 触发网络安全拦截"
+  else
+    green "[$label] Reddit(IPv4): 未触发网络安全拦截"
+  fi
+
+  result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' \
+    -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' \
+    -x "socks5h://127.0.0.1:$port" 'https://www.paypal.com/signin' 2>/dev/null || true)"
+  code="$(printf '%s\n' "$result" | tail -n 1)"
+  if printf '%s' "$result" | grep -qiE 'captcha|security challenge|verify your identity|unusual activity'; then
+    yellow "[$label] PayPal(IPv4): 触发安全验证"
+  elif [ "$code" = "200" ]; then
+    green "[$label] PayPal(IPv4): 未触发安全验证"
+  else
+    yellow "[$label] PayPal(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
+  fi
+
+  result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' \
+    -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' \
+    -x "socks5h://127.0.0.1:$port" 'https://www.barchart.com/' 2>/dev/null || true)"
+  code="$(printf '%s\n' "$result" | tail -n 1)"
+  if [ "$code" = "200" ] && [ "${#result}" -gt 5000 ]; then
+    green "[$label] Barchart(IPv4): 未触发机器人拦截"
+  elif [ "$code" = "202" ] || [ "$code" = "403" ] || [ "$code" = "429" ]; then
+    yellow "[$label] Barchart(IPv4): 触发机器人拦截 (HTTP $code)"
+  else
+    yellow "[$label] Barchart(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
+  fi
+
+  result="$(curl -sL --compressed --max-time 15 -w '\n%{http_code}' \
+    -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36' \
+    -x "socks5h://127.0.0.1:$port" 'https://x.com/login' 2>/dev/null || true)"
+  code="$(printf '%s\n' "$result" | tail -n 1)"
+  if printf '%s' "$result" | grep -qiE 'suspicious activity|unusual activity|verify your identity|automated behavior'; then
+    yellow "[$label] X(IPv4): 触发安全验证"
+  elif [ "$code" = "200" ]; then
+    green "[$label] X(IPv4): 未触发安全验证"
+  else
+    yellow "[$label] X(IPv4): 返回 HTTP ${code:-无响应},不能判断风险"
+  fi
+}
+
 test_egress() {
   local name port ip google
   for pair in "只IPv4通道:$V4_PORT" "双栈通道:$DUAL_PORT" "只IPv6通道:$V6_PORT" "IPv6WARP+IPv4本地通道:$FAMILY_PORT"; do
@@ -527,6 +613,8 @@ test_egress() {
   v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
   info "[双栈通道] IPv6出口: ${v6:-获取失败}"
   youtube_test "$DUAL_PORT" "双栈通道"
+  risk_test "$DUAL_PORT" "双栈通道"
+  ipv4_risk_test "$DUAL_PORT" "双栈通道"
 }
 
 # ---------- 配置自动接入 ----------
