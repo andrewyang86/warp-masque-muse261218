@@ -356,12 +356,19 @@ show_ip_history() {
     info "最近 50 条出口 IP 记录 ($IP_HISTORY_FILE):"
     tail -n 50 "$IP_HISTORY_FILE"
   else
-    yellow "还没有出口 IP 记录。选 1、4 或 6 后会自动记录当次 IPv6 和检测备注(通过/风险)。"
+    yellow "还没有出口 IP 记录。选 4 测试或后台检测到自动跳 IP 后会记录当次 IPv6 和检测备注(通过/风险)。"
   fi
 }
 
+sync_last_ipv6() { # 同步后台监测的旧地址,不写选项8记录:选项1/6/刷IP换的地址不算自动跳IP
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  local v6
+  v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null || true)"
+  [ -n "$v6" ] && printf '%s\n' "$v6" > "$STATE_DIR/last-ipv6.txt" 2>/dev/null || true
+}
 update_last_result() { # 只更新通过/风险状态,不写选项8记录
   mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  sync_last_ipv6
   if [ "${TEST_FAIL:-1}" = "0" ]; then echo pass > "$STATE_DIR/last-result.txt"
   elif [ "${AUTO_REROLLING:-0}" != "1" ]; then echo risk > "$STATE_DIR/last-result.txt"; fi
 }
@@ -370,6 +377,7 @@ record_current_ipv6_unmarked() { # $1 = 来源(选项1安装/重连、选项4测
   v6="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$DUAL_PORT" https://api6.ipify.org 2>/dev/null)"
   local remark="检测通过"; [ "${TEST_FAIL:-1}" = "0" ] || remark="检测风险"
   record_ip_history "$1" "$v6" "$remark"
+  [ -n "$v6" ] && printf '%s\n' "$v6" > "$STATE_DIR/last-ipv6.txt" 2>/dev/null || true
   if [ "$remark" = "检测通过" ]; then printf 'pass\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
   elif [ "${AUTO_REROLLING:-0}" != "1" ]; then printf 'risk\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true; fi
   info "已记录本次 IPv6 出口($remark): ${v6:-获取失败}。"
@@ -390,6 +398,8 @@ HISTORY_FILE="$STATE_DIR/ip-history.log"
 LAST_FILE="$STATE_DIR/last-ipv6.txt"
 mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
 [ -f "$STATE_DIR/paused" ] && exit 0
+# 自动刷 IP 进行中时不监测:刷的过程换的地址不算自动跳IP,刷完脚本会同步旧地址
+flock -n "$STATE_DIR/reroll.lock" true 2>/dev/null || exit 0
 
 check_all() { # 跳 IP 后静默全测:Google/YouTube,全过才通过
   local port="$1" result code page parsed status reason stream_url stream_result stream_code stream_size
@@ -1118,11 +1128,13 @@ toggle_pause() { # 菜单9:暂停/恢复本脚本后台监测+自动刷IP(通道
   fi
 }
 reroll_finish() { # 刷 IP 结束(成功或放弃)后直接执行选项3:双核心全部流量接入本通道并重启
+  sync_last_ipv6
   info "自动刷 IP 结束,执行选项 3 快捷接入(sing-box + Xray 全部流量)..."
   patch_flow singbox quick </dev/null || true
   patch_flow xray quick </dev/null || true
 }
-maybe_auto_reroll() { # 手动菜单1/4/6测出风险也自动刷
+maybe_auto_reroll() { # 手动菜单1/4/6测出风险也自动刷(暂停休息时不刷)
+  [ -f "$STATE_DIR/paused" ] && { yellow "本脚本已暂停(休息中),不自动刷 IP。选菜单 9 开始刷。"; return 0; }
   [ "${TEST_FAIL:-1}" = "0" ] && return 0
   [ "${AUTO_REROLLING:-0}" = "1" ] && return 0
   auto_reroll
