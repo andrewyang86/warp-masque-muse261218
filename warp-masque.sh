@@ -22,6 +22,7 @@ DUAL_PORT=40002
 V6_PORT=40003
 FAMILY_PORT=40004
 STATE_DIR=/etc/warp-masque
+SHARED_STATE_DIR="${WARP_SHARED_STATE_DIR:-/etc/warp-shared}" # 与另一个 WARP 脚本共用:防两个脚本同时刷 IP 抢节点
 ROUTER_BIN_DIR=/usr/local/lib/warp-masque
 ROUTER_CONFIG="$STATE_DIR/router.json"
 IP_HISTORY_FILE="${WARP_IP_HISTORY_FILE:-$STATE_DIR/ip-history.log}"
@@ -402,6 +403,9 @@ mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
 [ -f "$STATE_DIR/paused" ] && exit 0
 # 自动刷 IP 进行中时不监测:刷的过程换的地址不算自动跳IP,刷完脚本会同步旧地址
 flock -n "$STATE_DIR/reroll.lock" true 2>/dev/null || exit 0
+# 另一个 WARP 脚本刷 IP 时也不监测:同机两条隧道可能共用同一 NAT 出口,重复探针/记录没意义
+mkdir -p /etc/warp-shared 2>/dev/null || exit 0
+flock -n /etc/warp-shared/reroll.lock true 2>/dev/null || exit 0
 
 check_all() { # 跳 IP 后静默测 YouTube
   local port="$1" result code page parsed status reason stream_url stream_result stream_code stream_size
@@ -1083,12 +1087,29 @@ auto_reroll_reregister() { # 选项6等效:删注册换新账户(无确认)
     configure_and_connect_warp
   ) >/dev/null 2>&1
 }
-auto_reroll() { # 检测风险后自动刷:每账户选项1最多10次,共3个账户30次;通过即停
+auto_reroll_locked() { # 检测风险后自动刷:每账户重连最多30次,共3个账户90次;通过即停
   [ "${AUTO_REROLLING:-0}" = "1" ] && return 0
   require_root_debian
-  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  mkdir -p "$STATE_DIR" "$SHARED_STATE_DIR" 2>/dev/null || return 0
+  # 跨脚本锁:同机 MASQUE 与 WireGuard 可能共用同一 NAT 出口,两个脚本同时刷会互相抢 IP 和节点,只让一个刷
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>"$SHARED_STATE_DIR/reroll.lock" 2>/dev/null || return 0
+    if ! flock -n 8 2>/dev/null; then
+      yellow "另一个 WARP 脚本正在刷 IP,本次不重复刷,也不抢节点。"
+      return 0
+    fi
+  fi
+  SHARED_REROLL_LOCK_HELD=1
   exec 9>"$STATE_DIR/reroll.lock" 2>/dev/null || return 0
   flock 9 2>/dev/null || true
+  # 后台触发时先复测:另一个脚本可能刚刷到通过的 IP,别把干净 IP 又刷走
+  if [ "${WARP_AUTO_REROLL:-0}" = "1" ]; then
+    test_egress; update_last_result
+    if [ "${TEST_FAIL:-1}" = "0" ]; then
+      green "复测已通过(可能另一个脚本刚刷好),不重复刷 IP。"
+      return 0
+    fi
+  fi
   AUTO_REROLLING=1
   local round attempt total=0
   yellow "检测风险,开始自动刷 IP:每账户重连最多 30 次,共 3 个账户最多 90 次,检测通过即停。"
@@ -1122,6 +1143,27 @@ auto_reroll() { # 检测风险后自动刷:每账户选项1最多10次,共3个�
   AUTO_REROLLING=0; record_current_ipv6_unmarked "刷IP完成" "${TEST_IPV6:-}"; reroll_finish
   return 0
 }
+auto_reroll() { ( auto_reroll_locked ); } # 子 shell 执行,刷完自动释放跨脚本锁和本脚本锁
+reroll_finish_locked() { # 刷 IP 结束(成功或放弃)后直接执行选项3:双核心全部流量接入本通道并重启
+  sync_last_ipv6
+  info "自动刷 IP 结束,执行选项 3 快捷接入(sing-box + Xray 全部流量)..."
+  patch_flow singbox quick </dev/null || true
+  patch_flow xray quick </dev/null || true
+}
+reroll_finish() { # 另一个脚本刷 IP 时不抢节点;自己刷 IP 时已持有跨脚本锁,直接执行
+  if [ "${SHARED_REROLL_LOCK_HELD:-0}" = "1" ]; then reroll_finish_locked; return 0; fi
+  (
+    mkdir -p "$SHARED_STATE_DIR" 2>/dev/null || exit 0
+    if command -v flock >/dev/null 2>&1; then
+      exec 8>"$SHARED_STATE_DIR/reroll.lock" 2>/dev/null || exit 0
+      if ! flock -n 8 2>/dev/null; then
+        yellow "另一个 WARP 脚本正在刷 IP,本次不执行选项 3 抢节点。"
+        exit 0
+      fi
+    fi
+    reroll_finish_locked
+  )
+}
 toggle_pause() { # 菜单9:暂停/恢复本脚本后台监测+自动刷IP(通道本身不停)
   require_root_debian || return 0
   mkdir -p "$STATE_DIR" 2>/dev/null || return 0
@@ -1132,12 +1174,6 @@ toggle_pause() { # 菜单9:暂停/恢复本脚本后台监测+自动刷IP(通道
     : > "$STATE_DIR/paused"
     yellow "已暂停休息:后台不再监测跳 IP、不再自动刷 IP、不抢节点。通道本身保持运行,手动选 1/4/6 仍可测,选菜单 4 开始刷。"
   fi
-}
-reroll_finish() { # 刷 IP 结束(成功或放弃)后直接执行选项3:双核心全部流量接入本通道并重启
-  sync_last_ipv6
-  info "自动刷 IP 结束,执行选项 3 快捷接入(sing-box + Xray 全部流量)..."
-  patch_flow singbox quick </dev/null || true
-  patch_flow xray quick </dev/null || true
 }
 maybe_auto_reroll_or_finish() { # 选项1/6:通过直接执行选项3,风险自动刷(暂停时都不做)
   [ -f "$STATE_DIR/paused" ] && { yellow "本脚本已暂停(休息中),不自动刷 IP、不执行选项 3。选菜单 4 开始刷。"; return 0; }
