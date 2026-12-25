@@ -369,7 +369,7 @@ sync_last_ipv6() { # 同步后台监测的旧地址,不写选项8记录:选项1/
 update_last_result() { # 只更新通过/风险状态,不写选项8记录
   mkdir -p "$STATE_DIR" 2>/dev/null || return 0
   sync_last_ipv6
-  printf '%s\n' "$(date +%s)" > "$STATE_DIR/last-yt-check.txt" 2>/dev/null || true
+  printf '%s\n' "$(( $(date +%s) + 480 + RANDOM % 361 ))" > "$STATE_DIR/last-yt-due.txt" 2>/dev/null || true
   if [ "${TEST_FAIL:-1}" = "0" ]; then echo pass > "$STATE_DIR/last-result.txt"
   elif [ "${AUTO_REROLLING:-0}" != "1" ]; then echo risk > "$STATE_DIR/last-result.txt"; fi
 }
@@ -381,7 +381,7 @@ record_current_ipv6_unmarked() { # $1 = 来源(选项1安装/重连、选项4测
   [ -n "$v6" ] && printf '%s\n' "$v6" > "$STATE_DIR/last-ipv6.txt" 2>/dev/null || true
   if [ "$remark" = "检测通过" ]; then printf 'pass\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
   elif [ "${AUTO_REROLLING:-0}" != "1" ]; then printf 'risk\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true; fi
-  printf '%s\n' "$(date +%s)" > "$STATE_DIR/last-yt-check.txt" 2>/dev/null || true
+  printf '%s\n' "$(( $(date +%s) + 480 + RANDOM % 361 ))" > "$STATE_DIR/last-yt-due.txt" 2>/dev/null || true
   info "已记录本次 IPv6 出口($remark): ${v6:-获取失败}。"
 }
 
@@ -419,7 +419,7 @@ print(p.get("status","")); print((p.get("reason","") or "").replace(chr(10)," ")
   status="$(printf '%s\n' "$parsed" | sed -n '1p')"; reason="$(printf '%s\n' "$parsed" | sed -n '2p')"; stream_url="$(printf '%s\n' "$parsed" | sed -n '3p')"
   printf '%s' "$reason" | grep -qi 'not a bot' && return 1
   [ "$status" = "OK" ] && [ -n "$stream_url" ] || return 1
-  stream_result="$(curl -sL -o /dev/null -w '%{http_code} %{size_download}' --max-time 15 -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' -r '0-65535' -x "socks5h://127.0.0.1:$port" "$stream_url" 2>/dev/null || true)"
+  stream_result="$(curl -sL -o /dev/null -w '%{http_code} %{size_download}' --max-time 15 -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' -r "0-$((32767 + RANDOM % 65536))" -x "socks5h://127.0.0.1:$port" "$stream_url" 2>/dev/null || true)"
   stream_code="${stream_result%% *}"; stream_size="${stream_result##* }"
   { [ "$stream_code" = "200" ] || [ "$stream_code" = "206" ]; } && [ "${stream_size:-0}" -gt 0 ] 2>/dev/null || return 1
   return 0
@@ -432,12 +432,12 @@ if [ -z "$last" ]; then
   printf '%s\n' "$v6" > "$LAST_FILE"
   exit 0
 fi
-now="$(date +%s)"; last_yt=0
-[ -f "$STATE_DIR/last-yt-check.txt" ] && last_yt="$(cat "$STATE_DIR/last-yt-check.txt" 2>/dev/null || echo 0)"
-case "$last_yt" in ''|*[!0-9]*) last_yt=0 ;; esac
-if [ "$v6" = "$last" ] && [ $((now-last_yt)) -ge 600 ]; then
-  # IP 没跳也每 10 分钟测一次 YouTube:同一 IP 后来被标记也能发现
-  printf '%s\n' "$now" > "$STATE_DIR/last-yt-check.txt" 2>/dev/null || true
+now="$(date +%s)"; yt_due=0
+[ -f "$STATE_DIR/last-yt-due.txt" ] && yt_due="$(cat "$STATE_DIR/last-yt-due.txt" 2>/dev/null || echo 0)"
+case "$yt_due" in ''|*[!0-9]*) yt_due=0 ;; esac
+if [ "$v6" = "$last" ] && [ "$now" -ge "$yt_due" ]; then
+  # IP 没跳也约每 8-14 分钟随机测一次 YouTube:同一 IP 后来被标记也能发现,间隔不整齐
+  printf '%s\n' "$(( now + 480 + RANDOM % 361 ))" > "$STATE_DIR/last-yt-due.txt" 2>/dev/null || true
   remark="检测风险"; check_all 40002 && remark="检测通过"
   prev=""; [ -f "$STATE_DIR/last-result.txt" ] && prev="$(cat "$STATE_DIR/last-result.txt" 2>/dev/null || true)"
   if [ "$remark" = "检测通过" ]; then
@@ -454,7 +454,7 @@ if [ "$v6" = "$last" ] && [ $((now-last_yt)) -ge 600 ]; then
   fi
 fi
 if [ "$v6" != "$last" ]; then
-  printf '%s\n' "$(date +%s)" > "$STATE_DIR/last-yt-check.txt" 2>/dev/null || true
+  printf '%s\n' "$(( $(date +%s) + 480 + RANDOM % 361 ))" > "$STATE_DIR/last-yt-due.txt" 2>/dev/null || true
   remark="检测风险"; check_all 40002 && remark="检测通过"
   printf '%s\t%s\tfrom %s\t%s\t%s\n' "$v6" "自动检测IP变化" "$last" "$remark" \
     "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S 北京时间(UTC+8)')" >> "$HISTORY_FILE" 2>/dev/null || true
@@ -561,7 +561,7 @@ print(url)
   fi
   stream_result="$(curl -sL -o /dev/null -w '%{http_code} %{size_download}' --max-time 15 \
     -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' \
-    -r '0-65535' -x "socks5h://127.0.0.1:$port" "$stream_url" 2>/dev/null || true)"
+    -r "0-$((32767 + RANDOM % 65536))" -x "socks5h://127.0.0.1:$port" "$stream_url" 2>/dev/null || true)"
   stream_code="${stream_result%% *}"
   stream_size="${stream_result##* }"
   if { [ "$stream_code" = "200" ] || [ "$stream_code" = "206" ]; } && [ "${stream_size:-0}" -gt 0 ] 2>/dev/null; then
