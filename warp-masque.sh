@@ -442,7 +442,7 @@ if [ "$v6" = "$last" ] && [ "$now" -ge "$yt_due" ]; then
   prev=""; [ -f "$STATE_DIR/last-result.txt" ] && prev="$(cat "$STATE_DIR/last-result.txt" 2>/dev/null || true)"
   if [ "$remark" = "检测通过" ]; then
     printf 'pass\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
-  elif [ "$prev" = "pass" ] || [ -z "$prev" ]; then
+  elif [ "$prev" != "risk-exhausted" ]; then
     printf '%s\t%s\t%s\t%s\n' "$v6" "定时检测风险" "$remark" "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S 北京时间(UTC+8)')" >> "$HISTORY_FILE" 2>/dev/null || true
     tmp_script="$(mktemp /tmp/warp-masque-reroll.XXXXXX.sh)"
     if curl -fsSL --max-time 30 https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh -o "$tmp_script"; then
@@ -462,7 +462,7 @@ if [ "$v6" != "$last" ]; then
   prev=""; [ -f "$STATE_DIR/last-result.txt" ] && prev="$(cat "$STATE_DIR/last-result.txt" 2>/dev/null || true)"
   if [ "$remark" = "检测通过" ]; then
     printf 'pass\n' > "$STATE_DIR/last-result.txt" 2>/dev/null || true
-  elif [ "$prev" = "pass" ] || [ -z "$prev" ]; then
+  elif [ "$prev" != "risk-exhausted" ]; then
     # 从检测通过变成检测风险:启动自动刷 IP(最多 90 次选项1,含两次换账户)
     tmp_script="$(mktemp /tmp/warp-masque-reroll.XXXXXX.sh)"
     if curl -fsSL --max-time 30 https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh -o "$tmp_script"; then
