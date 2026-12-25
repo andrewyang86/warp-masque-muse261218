@@ -419,7 +419,7 @@ print(p.get("status","")); print((p.get("reason","") or "").replace(chr(10)," ")
   status="$(printf '%s\n' "$parsed" | sed -n '1p')"; reason="$(printf '%s\n' "$parsed" | sed -n '2p')"; stream_url="$(printf '%s\n' "$parsed" | sed -n '3p')"
   printf '%s' "$reason" | grep -qi 'not a bot' && return 1
   [ "$status" = "OK" ] && [ -n "$stream_url" ] || return 1
-  stream_result="$(curl -sL -o /dev/null -w '%{http_code} %{size_download}' --max-time 15 -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' -r "0-$((32767 + RANDOM % 65536))" -x "socks5h://127.0.0.1:$port" "$stream_url" 2>/dev/null || true)"
+  stream_result="$(curl -sL -o /dev/null -w '%{http_code} %{size_download}' --max-time 15 -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' -r "0-$((65536 + RANDOM % 65536))" -x "socks5h://127.0.0.1:$port" "$stream_url" 2>/dev/null || true)"
   stream_code="${stream_result%% *}"; stream_size="${stream_result##* }"
   { [ "$stream_code" = "200" ] || [ "$stream_code" = "206" ]; } && [ "${stream_size:-0}" -gt 0 ] 2>/dev/null || return 1
   return 0
@@ -561,7 +561,7 @@ print(url)
   fi
   stream_result="$(curl -sL -o /dev/null -w '%{http_code} %{size_download}' --max-time 15 \
     -H 'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip' \
-    -r "0-$((32767 + RANDOM % 65536))" -x "socks5h://127.0.0.1:$port" "$stream_url" 2>/dev/null || true)"
+    -r "0-$((65536 + RANDOM % 65536))" -x "socks5h://127.0.0.1:$port" "$stream_url" 2>/dev/null || true)"
   stream_code="${stream_result%% *}"
   stream_size="${stream_result##* }"
   if { [ "$stream_code" = "200" ] || [ "$stream_code" = "206" ]; } && [ "${stream_size:-0}" -gt 0 ] 2>/dev/null; then
