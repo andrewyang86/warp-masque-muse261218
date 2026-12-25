@@ -79,7 +79,7 @@ install_shortcut() { # 安装快捷命令 wm:以后 SSH 里输 wm 就打开本�
   cat > "$SHORTCUT_PATH" <<EOF
 #!/usr/bin/env bash
 # warp-masque shortcut: 打开 warp-masque 脚本菜单(每次从 GitHub 拉最新版)
-exec bash <(curl -fsSL $SCRIPT_URL) "\$@"
+exec bash <(curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors $SCRIPT_URL) "\$@"
 EOF
   chmod +x "$SHORTCUT_PATH"
   [ "$is_new" = "1" ] && green "快捷命令已安装:以后在 SSH 里直接输入 wm 回车,就能打开本脚本菜单。"
@@ -449,7 +449,7 @@ if [ "$v6" = "$last" ] && [ "$now" -ge "$yt_due" ]; then
   elif [ "$prev" != "risk-exhausted" ]; then
     printf '%s\t%s\t%s\t%s\n' "$v6" "定时检测风险" "$remark" "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S 北京时间(UTC+8)')" >> "$HISTORY_FILE" 2>/dev/null || true
     tmp_script="$(mktemp /tmp/warp-masque-reroll.XXXXXX.sh)"
-    if curl -fsSL --max-time 30 https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh -o "$tmp_script"; then
+    if curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --max-time 60 https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh -o "$tmp_script"; then
       WARP_AUTO_REROLL=1 bash "$tmp_script" || true
     fi
     rm -f "$tmp_script"
@@ -469,7 +469,7 @@ if [ "$v6" != "$last" ]; then
   elif [ "$prev" != "risk-exhausted" ]; then
     # 从检测通过变成检测风险:启动自动刷 IP(最多 90 次选项1,含两次换账户)
     tmp_script="$(mktemp /tmp/warp-masque-reroll.XXXXXX.sh)"
-    if curl -fsSL --max-time 30 https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh -o "$tmp_script"; then
+    if curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --max-time 60 https://raw.githubusercontent.com/andrewyang86/warp-masque-muse261218/main/warp-masque.sh -o "$tmp_script"; then
       WARP_AUTO_REROLL=1 bash "$tmp_script" || true
     fi
     rm -f "$tmp_script"
